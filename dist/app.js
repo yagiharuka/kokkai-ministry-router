@@ -151,6 +151,43 @@ function bindDiagnosticCopy(text){
   }finally{if($('diagnostic-copy')===button)button.disabled=false;}
  });
 }
+// Independent full-text results. Never infer an assignment, repair AI citations,
+// or promote a model decision. Only show literal sentences from one record.
+function sourceMatches(input,rows){
+ const query=String(input||'').normalize('NFKC').trim();
+ const split=query.match(/^([\p{L}\p{N}・ー]{4,60}?)(?:を|は|について)(.+)$/u);
+ if(!split)return [];
+ const actions=[/やめ|止める|廃止|撤廃|打ち切|中止|廃する/u,/見直|再検討|禁止|規制|廃止|撤廃/u,/禁止|禁じ/u,/継続|存続|維持/u,/縮小|削減|縮減/u,/拡大|増額|増や|拡充/u];
+ const action=actions.find(re=>re.test(split[2]));
+ const terms=split[1].replace(/の(?:あり方|在り方|是非)$/u,'').split('の');
+ if(terms.some(t=>t.length<2)||terms.length>4||(!action&&terms.length<2))return [];
+ const focus=terms.at(-1), subject=terms[0];
+ const hits=[],seen=new Set();
+ const sentences=t=>t.match(/[^。！？?]+[。！？?]?/gu)||[];
+ for(const row of rows){
+  if(!row?.position||typeof row.question!=='string'||typeof row.answer!=='string'||row.meeting==='本会議'||seen.has(row.url)||
+     !/^https:\/\/kokkai\.ndl\.go\.jp\/txt\/[A-Za-z0-9]+\/\d+$/.test(row.url))continue;
+  const qs=sentences(row.question),as=sentences(row.answer);
+  const both=t=>row.question.includes(t)&&row.answer.includes(t);
+  if(!both(subject)||!row.answer.includes(focus))continue;
+  // Require every modifier in the pair. An acronym may be spelled out in
+  // the source, so retain a long, literal noun following it on both sides.
+  if(!terms.slice(1,-1).every(t=>both(t)||(/^[A-Z]{2,}[一-龥]{4,}$/u.test(t)&&both(t.replace(/^[A-Z]+/,'')))))continue;
+  const anchor=focus.length>=6?focus.slice(0,-2):focus;
+  const q=action?qs.find(s=>s.includes(anchor)&&action.test(s)):
+    qs.find(s=>s.includes(subject)&&s.includes(focus))||qs.findLast(s=>s.includes(subject));
+  const a=as.find(s=>s.includes(focus)&&(action?action.test(s)||/見直|検討|維持|方針|慎重|必要性/u.test(s):s.includes(subject)));
+  if(!q||!a)continue;
+  seen.add(row.url);
+  hits.push({...row,question_evidence:q,answer_evidence:a,review_reason:'',
+   ministry:row.position});
+ }
+ return hits.sort((a,b)=>Number(a.candidate_id?.slice(1)||0)-Number(b.candidate_id?.slice(1)||0)).slice(0,3);
+}
+function sourceMatchSection(items){
+ if(!items.length)return '';
+ return '<div class="examples"><h3>質問と答弁の原文に共通する語がある質疑</h3><p class="caveat">答弁当時の肩書きを表示しています。原文の語句で抽出した候補で、所管は未確定です。AIの採用件数や割合には含めていません。</p>'+items.map(evidenceCard).join('')+'</div>';
+}
 function decisionSourceSection(items){
  if(!items.length)return '';
  const list=items.map(x=>'<article><div class="meta"><strong>'+escape(x.position)+'</strong><span>'+escape(x.date)+' · '+escape(x.meeting)+'</span></div><p>'+escape(x.sentence)+'</p><footer><span>'+escape(x.speaker)+'</span><a href="'+escape(x.url)+'" target="_blank" rel="noopener noreferrer">会議録の発言を見る ↗</a></footer></article>').join('');
@@ -162,7 +199,8 @@ function render(r){
  const evidence=shares.length?r.evidence||[]:[];
  const pending=r.review_candidates||[];
  const attribution=reviewed&&Array.isArray(r.attribution_pending)?r.attribution_pending.slice(0,24):[];
- const related=reviewed&&!shares.length&&Array.isArray(r.decision_sources)?r.decision_sources.filter(x=>x&&typeof x.sentence==='string'&&typeof x.topic==='string'&&x.sentence.includes(x.topic)&&/^https:\/\/kokkai\.ndl\.go\.jp\/txt\/[A-Za-z0-9]+\/\d+$/.test(x.url)).slice(0,3):[];
+ const matches=reviewed&&!shares.length&&!attribution.length?sourceMatches(r.question,[...pending,...(r.rejected_evidence||[])]):[];
+ const related=reviewed&&!shares.length&&Array.isArray(r.decision_sources)?r.decision_sources.filter(x=>x&&!matches.some(m=>m.url===x.url)&&typeof x.sentence==='string'&&typeof x.topic==='string'&&x.sentence.includes(x.topic)&&/^https:\/\/kokkai\.ndl\.go\.jp\/txt\/[A-Za-z0-9]+\/\d+$/.test(x.url)).slice(0,3):[];
  let title='関連質疑での答弁割合',note='',count='';
  if(shares.length){
   count=r.pairs+'件の質疑から算出';
@@ -196,6 +234,10 @@ function render(r){
   title='直接の答弁は未確認です。関連する発言があります';
   note='同じ名称が含まれる答弁を参考に表示しています。質問案への回答や正式な所管を確認した件数には含めません。';
  }
+ if(matches.length){
+  title='原文検索の候補 '+matches.length+'件';
+  note='省庁別の割合を出せる答弁はありません。国会で誰がどう答えたかを原文で確認できます。';
+ }
  const unresolved=Math.max(0,Number(r.uncertain_candidates||0)-Number(r.context_pending_candidates||0));
  const analyzedAt=Date.parse(r.analyzed_at||'');
  const saved=reviewed&&cachedResult(r)?'<p class="caveat">保存済みの結果を表示しています'+(Number.isFinite(analyzedAt)?'（'+escape(new Intl.DateTimeFormat('ja-JP',{timeZone:'Asia/Tokyo',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}).format(new Date(analyzedAt)))+' 検索）':'')+(r.assessment_partial||r.partial||unresolved?'。保留のある結果は短時間だけ再利用します。</p>':'。同じ質問の結果は最大24時間再利用します。</p>'):'';
@@ -213,7 +255,7 @@ function render(r){
  // Counts and error categories only: no prompts, generated text or secrets.
  const rows=diagnosticRows(r.review_diagnostics),diagnostic=diagnosticText(r,rows);
  $('results').setAttribute('data-review-diagnostics',JSON.stringify(rows));
- $('results').innerHTML=engineNotice+limitedNotice+incompleteNotice+'<div class="heading"><div><p class="eyebrow">分析結果</p><h2>'+title+'</h2></div><span>'+count+'</span></div>'+shareHtml+stats+saved+timingSection(r)+diagnosticSection(diagnostic)+'<p class="caveat">'+note+'</p>'+acceptedHtml+attributionHtml+decisionSourceSection(related)+pendingHtml+rejectedHtml+'<div id="law-results">'+lawSection(r)+'</div>'+(r.search_limited?'<p class="caveat">取得件数の上限に達しました。確認できた一部の事例です。</p>':'')+(r.assessment_partial?'<p class="caveat">未完了分は不採用件数に含めていません。</p>':'')+(r.unreviewed_candidates?'<p class="caveat">ほかに未判定の候補が '+Number(r.unreviewed_candidates)+'件あります。</p>':'')+(r.partial?'<p class="caveat">一部の会議録を取得できませんでした。</p>':'');
+ $('results').innerHTML=engineNotice+limitedNotice+incompleteNotice+'<div class="heading"><div><p class="eyebrow">分析結果</p><h2>'+title+'</h2></div><span>'+count+'</span></div>'+shareHtml+stats+saved+timingSection(r)+diagnosticSection(diagnostic)+'<p class="caveat">'+note+'</p>'+acceptedHtml+attributionHtml+sourceMatchSection(matches)+decisionSourceSection(related)+pendingHtml+rejectedHtml+'<div id="law-results">'+lawSection(r)+'</div>'+(r.search_limited?'<p class="caveat">取得件数の上限に達しました。確認できた一部の事例です。</p>':'')+(r.assessment_partial?'<p class="caveat">未完了分は不採用件数に含めていません。</p>':'')+(r.unreviewed_candidates?'<p class="caveat">ほかに未判定の候補が '+Number(r.unreviewed_candidates)+'件あります。</p>':'')+(r.partial?'<p class="caveat">一部の会議録を取得できませんでした。</p>':'');
  bindDiagnosticCopy(diagnostic);
 
 }

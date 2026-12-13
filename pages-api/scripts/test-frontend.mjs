@@ -353,7 +353,25 @@ assert.ok(!render({...timedBase,routing_version:'<invalid>'}).includes('判定AP
 const source=await readFile(new URL('../frontend/app.js',import.meta.url),'utf8');
 assert.equal(await readFile(new URL('../../dist/app.js',import.meta.url),'utf8'),source,'Published and source frontend files must match');
 const page=await readFile(new URL('../../dist/index.html',import.meta.url),'utf8');
-assert.ok(page.includes('app.js?v=20261213-89'),'Frontend assets advertise the new receiver-contract version');
+assert.ok(page.includes('app.js?v=20261213-89.1'),'Frontend assets advertise the new receiver-contract version');
 assert.ok(source.includes('question:input,v:"20261213-89"'),'New analysis requests use the receiver-contract version');
 console.log('Frontend states, timings, safe numeric diagnostics, cache labels, absent usage, clipboard success/fallback/repeated taps, stale-copy isolation, escaping, unchanged source requests and nonblocking law lookup passed. No network or model calls.');
 
+
+// The verbatim section survives either review outcome without voting.
+const sourceRow={...item,url:'https://kokkai.ndl.go.jp/txt/1234X20250101/17',
+ question:'地域交通助成制度をやめるべきではないですか。',answer:'地域交通助成制度も見直しの対象です。',position:'担当大臣・特命担当大臣',candidate_id:'c1'};
+const lookup={assessment_status:'reviewed',question:'地域交通助成制度をやめるべきでは',shares:[],pairs:0};
+for(const key of ['review_candidates','rejected_evidence']){
+ const output=render({...lookup,[key]:[sourceRow]});
+ const block=output.split('<h3>質問と答弁の原文')[1].split(/<h3>|<details class="examples">/)[0];
+ for(const value of [sourceRow.question,sourceRow.answer,sourceRow.position,sourceRow.url])assert.ok(block.includes(value));
+ assert.ok(!output.includes('class="shares"'));
+}
+for(const patch of [{answer:'別の制度は見直しの対象です。'},{question:'地域交通助成制度の金額を教えてください。'},{answer:'地域交通助成制度の利用件数をお答えします。'},{url:'javascript:alert(1)'},{meeting:'本会議'}]){
+ assert.ok(!render({...lookup,review_candidates:[{...sourceRow,...patch}]}).includes('原文検索の候補'));
+}
+assert.ok(!render({...lookup,...base,review_candidates:[sourceRow]}).includes('原文検索の候補'));
+assert.ok(!render({...lookup,attribution_pending:[sourceRow],review_candidates:[sourceRow]}).includes('原文検索の候補'));
+assert.ok(!render({...lookup,assessment_status:'failed',review_candidates:[sourceRow]}).includes('原文検索の候補'));
+console.log('Verbatim question/answer matches remain separate from voting and exclude single-sided matches.');
