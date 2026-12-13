@@ -248,7 +248,7 @@ export async function reviewAssignments(question, result, env = {}, fetchModel =
       }
       reviewed.push({ ...row, screening: review.decision, review_reason: normalize(review.reason), question_evidence: questionQuoteWithContext(row.question, q), answer_evidence: a });
     }
-    const accepted = reviewed.filter(row => row.screening === 'accept');
+    const accepted = reviewed.filter(row => row.screening === 'accept' && !row.ministry_pending);
     const unique = [...new Map(accepted.map(row => [`${row.case_id}:${row.ministry}`, row])).values()];
     return { ...base, ...summarize(unique), evidence: unique.slice(0, 8), candidates: unique,
       review_candidates: reviewed.filter(row => row.screening === 'uncertain'),
@@ -413,7 +413,7 @@ export function completeUnusedReviewRefs(raw) {
 export async function reviewCompactAssignments(question, result, env = {}, fetchModel = fetch, ctx = {}) {
   const reviewStartedAt = ctx.reviewStartedAt ?? Date.now();
   const all = semanticCandidates(result, 96), variants = new Map();
-  const groupKey = row => `${row.case_id}:${row.ministry}`;
+  const groupKey = row => JSON.stringify([row.case_id, row.ministry, row.ministry_pending ? row.url : '']);
   for (const row of all) {
     if (!variants.has(groupKey(row))) variants.set(groupKey(row), []);
     variants.get(groupKey(row)).push(row);
@@ -430,7 +430,7 @@ export async function reviewCompactAssignments(question, result, env = {}, fetch
     review_reason: '本会議の総理答弁は抜粋だけでは割り振り根拠を確認できないため保留。',
   }));
   const eligible = available.filter(row => !needsFullPlenaryContext(row));
-  const candidates = diversifyCandidates(eligible, 24)
+  const candidates = diversifyCandidates(eligible, ctx.spreadReview && Number.isInteger(result.seat_budget) ? Math.max(1, Math.min(24, result.seat_budget)) : 24)
     .map((row, i) => ({ ...row, candidate_id: `c${i + 1}` }));
   const config = semanticConfiguration(env);
   const base = { ...result, shares: [], pairs: 0, evidence: [], candidates: [], rejected_evidence: [], review_candidates: [...candidates, ...contextPending],
@@ -459,6 +459,14 @@ export async function reviewCompactAssignments(question, result, env = {}, fetch
   }
   const ordered = [...questionGroups.values()].flat(), batches = [];
   for (let i = 0; i < ordered.length; i += 8) batches.push(ordered.slice(i, i + 8));
+  // Spread high ranks over independent failure domains when no duplicate
+  // question can lose shared context. Preserve batch sizes and token ceilings.
+  if (ctx.spreadReview && batches.length > 1 && questionGroups.size === candidates.length) {
+    let next = 0;
+    for (let i = 0; i < 8; i++) for (const batch of batches) {
+      if (i < batch.length) batch[i] = candidates[next++];
+    }
+  }
   const instructions = ctx.scopeCheck ? scopeInstructions : compactInstructions;
   const outputLimit = batch => ctx.scopeCheck ? 3072 : batch.length > 4 ? 3072 : 2048;
   const settledOutcomes = [];
@@ -648,46 +656,90 @@ export async function reviewCompactAssignments(question, result, env = {}, fetch
     const checked = await reviewCompactAssignments(question, {
       review_candidates: checking, recent_since: result.recent_since, searched: [], errors: [],
     }, env, fetchModel, { scopeCheck: true, reviewStartedAt, ...(typeof ctx.waitUntil === 'function' ? { waitUntil: ctx.waitUntil.bind(ctx) } : {}) });
-    const key = row => `${row.case_id}:${row.ministry}`;
-    const verified = new Map(checked.evidence.map(row => [key(row), row]));
+    const key = groupKey;
+    const verified = new Map([...checked.evidence, ...(checked.attribution_pending || [])].map(row => [key(row), row]));
     const pending = new Map(checked.review_candidates.map(row => [key(row), row]));
     const rejected = new Map((checked.rejected_evidence || []).map(row => [key(row), row]));
     for (const row of checking) {
       const final = verified.get(key(row)) || pending.get(key(row)) || rejected.get(key(row));
       if (final) Object.assign(row, { screening: final.screening, review_reason: final.review_reason,
         question_evidence: final.question_evidence, answer_evidence: final.answer_evidence });
-      else { row.screening = 'reject'; row.review_reason = '追加確認で、質問案が指定する対象・活動との対応を確認できなかった。'; }
+      else { row.screening = 'uncertain'; row.review_reason = '追加確認の判定が欠落したため保留。'; }
     }
     return { result: checked, missing: Math.max(0, checking.length - checked.reviewed_candidates) };
   };
-  const consumed = new Set(), reviewedByBatch = new Map();
-  let firstAmbiguous = [];
-  while (consumed.size < batches.length && !firstAmbiguous.length) {
-    await Promise.race(outcomePromises.filter((_, index) => !consumed.has(index)));
-    for (let index = 0; index < batches.length; index++) {
-      if (!consumed.has(index) && settledOutcomes[index]) {
-        consumed.add(index);
-        const rows = groundReviews(settledOutcomes[index]);
-        reviewedByBatch.set(index, rows);
-        firstAmbiguous.push(...ambiguousRows(rows));
+  const stableReview = async () => {
+    // Select by immutable retrieval priority, never promise completion order.
+    // An early check may run only for rows guaranteed a seat in every possible
+    // outcome of the unfinished batches. The second check fills remaining seats.
+    const rank = new Map(candidates.map((r, i) => [r.candidate_id, i]));
+    const byRank = (a, b) => rank.get(a.candidate_id) - rank.get(b.candidate_id);
+    // Interleave batch positions even when shared questions prevent scattering.
+    const priority = new Map();
+    batches.forEach((batch, b) => batch.forEach((r, i) => priority.set(r.candidate_id, i * batches.length + b)));
+    const byPriority = (a, b) => priority.get(a.candidate_id) - priority.get(b.candidate_id);
+    const done = new Set(), reviewed = [], waiting = [];
+    let earlyScope, reserved = 0;
+    while (done.size < batches.length) {
+      await Promise.race(outcomePromises.filter((_, i) => !done.has(i)));
+      for (const [i, batch] of batches.entries()) {
+        if (!done.has(i) && settledOutcomes[i]) {
+          done.add(i);
+          const rows = groundReviews(settledOutcomes[i]);
+          reviewed.push(...rows);
+          waiting.push(...ambiguousRows(rows));
+        }
+      }
+      waiting.sort(byPriority);
+      if (!earlyScope && waiting.length) {
+        const unknown = batches.filter((_, i) => !done.has(i)).flat();
+        const possible = [...waiting, ...unknown].sort(byPriority).slice(0, 8);
+        reserved = possible.filter(row => waiting.includes(row)).length;
+        if (reserved && (waiting.length < 8 || reserved === 8)) {
+          earlyScope = verifyScope(waiting.splice(0, reserved), reserved);
+        } else reserved = 0;
       }
     }
-  }
-  const earlyScope = verifyScope(firstAmbiguous, 8);
-  const { outcomes, tailScope } = await finishReviewTail({
-    outcomePromises, settledOutcomes, consumed, groundReviews, ambiguousRows,
-    reviewedByBatch, verifyScope, capacity: Math.max(0, 8 - firstAmbiguous.length),
-  });
-  const scopeOutcomes = (await Promise.all([earlyScope, tailScope])).filter(Boolean);
-  const reviewed = batches.flatMap((_, index) => reviewedByBatch.get(index));
+    reviewed.sort(byRank);
+    const outcomes = await Promise.all(outcomePromises);
+    const scopeOutcomes = (await Promise.all([earlyScope, verifyScope(waiting, 8 - reserved)])).filter(Boolean);
+    return { reviewed, outcomes, scopeOutcomes };
+  };
+  const originalReview = async () => {
+    const consumed = new Set(), reviewedByBatch = new Map();
+    let firstAmbiguous = [];
+    while (consumed.size < batches.length && !firstAmbiguous.length) {
+      await Promise.race(outcomePromises.filter((_, index) => !consumed.has(index)));
+      for (let index = 0; index < batches.length; index++) {
+        if (!consumed.has(index) && settledOutcomes[index]) {
+          consumed.add(index);
+          const rows = groundReviews(settledOutcomes[index]);
+          reviewedByBatch.set(index, rows);
+          firstAmbiguous.push(...ambiguousRows(rows));
+        }
+      }
+    }
+    const earlyScope = verifyScope(firstAmbiguous, 8);
+    const { outcomes, tailScope } = await finishReviewTail({
+      outcomePromises, settledOutcomes, consumed, groundReviews, ambiguousRows,
+      reviewedByBatch, verifyScope, capacity: Math.max(0, 8 - firstAmbiguous.length),
+    });
+    const scopeOutcomes = (await Promise.all([earlyScope, tailScope])).filter(Boolean);
+    const reviewed = batches.flatMap((_, index) => reviewedByBatch.get(index));
+    return { reviewed, outcomes, scopeOutcomes };
+  };
+  const { reviewed, outcomes, scopeOutcomes } = await (ctx.spreadReview ? stableReview() : originalReview());
   const scopeMissing = scopeOutcomes.reduce((sum, entry) => sum + entry.missing, 0);
   const accepted = reviewed.filter(row => row.screening === 'accept');
-  const unique = [...new Map(accepted.map(row => [`${row.case_id}:${row.ministry}`, row])).values()];
+  const unique = [...new Map(accepted.map(row => [groupKey(row), row])).values()];
   const errors = outcomes.map(outcome => outcome.error).filter(Boolean);
   for (const entry of scopeOutcomes) if (entry.result.assessment_error) errors.push(entry.result.assessment_error);
   const diagnostics = [...outcomes.map(outcome => outcome.diagnostic), ...scopeOutcomes.flatMap(entry => entry.result.review_diagnostics || [])];
   const completed = outcomes.reduce((sum, outcome) => sum + outcome.completed, 0) - scopeMissing;
-  return { ...base, ...summarize(unique), evidence: unique, candidates: unique,
+  const assigned = unique.filter(row => !row.ministry_pending);
+  const attribution = unique.filter(row => row.ministry_pending);
+  return { ...base, ...summarize(assigned), evidence: assigned, candidates: assigned,
+    ...(attribution.length ? { attribution_pending: attribution } : {}),
     // Bounded, source-backed audit trail. Rejected rows never affect shares.
     rejected_evidence: reviewed.filter(row => row.screening === 'reject').slice(0, 24),
     review_candidates: [...reviewed.filter(row => row.screening === 'uncertain'), ...contextPending],
@@ -700,6 +752,6 @@ export async function reviewCompactAssignments(question, result, env = {}, fetch
     rejected_candidates: reviewed.filter(row => row.screening === 'reject').length,
     uncertain_candidates: reviewed.filter(row => row.screening === 'uncertain').length + contextPending.length,
     search_feedback: reviewed.filter(row => row.screening === 'reject').map(row => row.review_reason).slice(0, 6),
-    historical_only: unique.length > 0 && unique.every(row => row.date && row.date < result.recent_since),
+    historical_only: assigned.length > 0 && assigned.every(row => row.date && row.date < result.recent_since),
   };
 }
