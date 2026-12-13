@@ -63,3 +63,24 @@ assert.equal(trace[2][1].nameOfMeeting,undefined);
 assert.equal(trace[2][1].from,'2001-01-01');
 console.log('Stable review order, output-limit isolation, attribution and focused retrieval passed offline.');
 
+
+import {decisionSources} from '../worker/semantic-review.mjs';
+const rejected = {...rows[0], screening:'reject',url:'https://kokkai.ndl.go.jp/txt/fixture/2'};
+assert.equal(decisionSources(prompt, [rejected])[0].sentence,rejected.answer);
+assert.equal(decisionSources(prompt, [{...rejected,screening:'uncertain'}]).length,0);
+assert.equal(decisionSources(prompt, [{...rejected,url:'https://example.invalid/x'}]).length,0);
+assert.equal(decisionSources(prompt, [{...rejected,answer:'別の措置を見直します。'}]).length,0);
+assert.equal(decisionSources('高校授業料無償化制度の効果を教えてください',[rejected]).length,0);
+const calls=[];
+const allNo={CLOUDFLARE_WORKERS_PLAN:'free',AI:{run:async(_,p)=>{
+  calls.push(p.messages[0].content);
+  return {response:{reviews:[{id:'c1',beneficiary:'',activity:'',comparison:'制度の見直しを説明',relation:'different',decision:'reject',q:'',a:''}]}};
+}}};
+const audit=await reviewCompactAssignments(prompt,{review_candidates:rows},allNo,fetch,{spreadReview:true});
+assert.ok(calls[0].includes('賛成・反対は不問'));
+assert.equal(audit.rejected_candidates,1);
+assert.equal(audit.decision_sources.length,1);
+assert.equal(audit.accepted_candidates,0);
+assert.deepEqual(audit.shares,[]);
+assert.equal(calls.length,1);
+console.log('Decision questions retain source references without overriding a negative judgment.');
