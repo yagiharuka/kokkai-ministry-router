@@ -10,7 +10,14 @@ import { runCacheWrite } from '../worker/background-cache.mjs';
 let checks = 0;
 const check = (name, fn) => { fn(); checks++; console.log('PASS ' + name); };
 const baselineSource = await readFile(new URL('./fixtures/semantic-review-before-receiver.mjs', import.meta.url), 'utf8');
-const currentSource = await readFile(new URL('../worker/semantic-review.mjs', import.meta.url), 'utf8');
+const updatedPolicySource = await readFile(new URL('../worker/semantic-review.mjs', import.meta.url), 'utf8');
+// Hold policy constant to isolate the receiver/rollback compatibility change.
+// The separate policy test below must instead see different cache identities.
+const rubric = /const (compactInstructions|scopeInstructions) = \x60[^\x60]*\x60;/g;
+const baselineRubrics = new Map([...baselineSource.matchAll(rubric)].map(([declaration, name]) => [name, declaration]));
+assert.equal(baselineRubrics.size, 2);
+assert.equal([...updatedPolicySource.matchAll(rubric)].length, 2);
+const currentSource = updatedPolicySource.replace(rubric, (_, name) => baselineRubrics.get(name));
 const bytes = Buffer.from(baselineSource);
 assert.equal(createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex'), '021c41a22906b3f16c2d695568e7f5ce52d137ef');
 function load(source, store = null) {
@@ -129,6 +136,22 @@ const rollback = await evaluate(baselineSource,()=>{},{store});
 check('Rolling back to strict main can consume the SAME cache without a new generation',()=>{
   assert.equal(rollback.payloads.length,0); assert.equal(rollback.result.reviewed_candidates,24);
   assert.equal(rollback.result.review_cache_hits,3); assert.deepEqual(rollback.result.evidence,repaired.result.evidence);
+});
+const upgradedPolicy = await evaluate(updatedPolicySource,()=>{},{store});
+const reuseNewPolicy = await evaluate(updatedPolicySource,()=>{},{store});
+check('Both rubric revisions bypass old judgment cache entries and reuse their own validated entries',()=>{
+  assert.equal(upgradedPolicy.payloads.length,3);
+  assert.equal(upgradedPolicy.result.review_cache_hits,0);
+  assert.equal(reuseNewPolicy.payloads.length,0);
+  assert.equal(reuseNewPolicy.result.review_cache_hits,3);
+  assert.deepEqual(upgradedPolicy.result.evidence,rollback.result.evidence);
+});
+const scopeStore = new Map();
+await evaluate(currentSource,()=>{},{store:scopeStore,scope:true});
+const upgradedScope = await evaluate(updatedPolicySource,()=>{},{store:scopeStore,scope:true});
+check('The additional-scope rubric also invalidates its own judgment cache',()=>{
+  assert.equal(upgradedScope.result.review_cache_hits,0);
+  assert.ok(upgradedScope.payloads.some(payload=>JSON.parse(payload)[1].reasoning_effort==='low'));
 });
 const invalidStore = new Map();
 await evaluate(currentSource,(r,i)=>{if(i===0)r.q='forged';},{store:invalidStore});

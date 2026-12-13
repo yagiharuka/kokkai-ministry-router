@@ -62,11 +62,11 @@ for (const query of new Set([...queries,...fixtures.map(f=>f.proposed_question)]
  equal(after.rankQuestions(speeches,plan,4), before.rankQuestions(speeches,plan,4), 'Legacy ranked questions');
  equal(after.pairAnswers(meetings,plan), before.pairAnswers(meetings,plan), 'Legacy turn alignment and agency attribution');
 }
-// Use the exact same retrieval controller with only its core import replaced.
+// Use the same controller with the old core and without memoization.
 const fastSource=await readFile(new URL('../worker/fast-retrieval.mjs',import.meta.url),'utf8');
 const baselineURL=new URL('./fixtures/routing-core-v79.mjs',import.meta.url).href;
 assert.ok(fastSource.includes("from './routing-core.mjs';"));
-const oldFast=await import('data:text/javascript;base64,'+Buffer.from(fastSource.replace("from './routing-core.mjs';",`from '${baselineURL}';`)).toString('base64'));
+const oldFast=await import('data:text/javascript;base64,'+Buffer.from(fastSource.replace("makeRecallScorer, ", "").replace("const scoreRecall = makeRecallScorer(plan);", "const scoreRecall = undefined;").replace("from './routing-core.mjs';",`from '${baselineURL}';`)).toString('base64'));
 for (const query of queries.slice(0,4)) {
  const plan=after.makePlan(query), traceA=[],traceB=[];
  const fake=trace=>async(resource,params)=>{trace.push({resource,params});return resource==='speech'?

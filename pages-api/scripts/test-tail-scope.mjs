@@ -69,6 +69,17 @@ checks += 3;
 
 // Run the complete production reviewer against exact baseline source with
 // identical mocked model responses, including negative and failed scope paths.
+// A later rubric intentionally changes only the system-policy body; the
+// output directive, candidate content and all other wire settings still match.
+function withoutRubric(payloads) {
+  return payloads.map(wire => {
+    const payload=JSON.parse(wire);
+    const system=payload.messages[0];
+    const lines=system.content.split('\n');
+    system.content=[lines[0],lines.at(-1)].join('\n');
+    return payload;
+  });
+}
 const baseSource = await readFile(new URL('./fixtures/semantic-review-v79.mjs',import.meta.url),'utf8');
 const blob = createHash('sha1').update(`blob ${Buffer.byteLength(baseSource)}\0`).update(baseSource).digest('hex');
 assert.equal(blob,'1fbd7485157e7a8ffae3b1ba856178f98bd6a0e9');
@@ -124,8 +135,8 @@ async function fullRun(source, counts, order, scopeFailure=false, blockLast=fals
 for(const counts of [[1,7,8],[1,1,1],[8,8,8],[0,7,1]])for(const order of [[0,1,2],[2,1,0],[1,0,2]])for(const failed of [false,true]) {
   const old=await fullRun(baseSource,counts,order,failed);
   const next=await fullRun(newSource,counts,order,failed);
-  assert.deepEqual(next.received,old.received,'All initial model payloads remain byte-for-byte equal');
-  assert.deepEqual(next.scopePayloads,old.scopePayloads,'All scope model payloads remain byte-for-byte equal');
+  assert.deepEqual(withoutRubric(next.received),withoutRubric(old.received),'Initial payloads apart from the rubric must match');
+  assert.deepEqual(withoutRubric(next.scopePayloads),withoutRubric(old.scopePayloads),'Scope payloads apart from the rubric must match');
   assert.deepEqual(next.result,old.result,'Decisions, quotes, ownership, counts and errors must match, except clock diagnostics');
   assert.ok(next.peak<=3,'Maximum concurrent model requests must not grow');
   checks++;
@@ -134,7 +145,7 @@ for (const initialFailure of [0,1,2]) for (const order of [[0,1,2],[2,1,0],[1,0,
   const old=await fullRun(baseSource,[1,7,8],order,false,false,initialFailure);
   const next=await fullRun(newSource,[1,7,8],order,false,false,initialFailure);
   assert.deepEqual(next.result,old.result,'Initial failure remains partial without changing successful scope payloads');
-  assert.deepEqual(next.scopePayloads,old.scopePayloads);
+  assert.deepEqual(withoutRubric(next.scopePayloads),withoutRubric(old.scopePayloads));
   assert.ok(next.peak<=3);
   checks++;
 }
@@ -145,4 +156,4 @@ assert.equal(overlapped.result.reviewed_candidates,24);
 assert.equal(overlapped.result.pairs,8);
 checks++;
 console.log(JSON.stringify({kind:'offline tail-scope equivalence and actual reviewer scheduling',checks,baseline_blob:blob,
-  same_model_payloads:true,external_requests:0,live_latency_measured:false,overlap_events:overlapped.events}));
+  same_model_payloads_except_rubric:true,external_requests:0,live_latency_measured:false,overlap_events:overlapped.events}));
