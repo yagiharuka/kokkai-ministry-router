@@ -131,3 +131,10 @@ console.log('Proposal response classes, incorrect citations, duplicate IDs and l
 
 assert.equal((await stanceReview([{id:'c1'},row])).accepted_candidates,0);
 assert.equal((await stanceReview([row])).review_diagnostics[0].output_format,'proposal_v1');
+
+for(const response of ['other','unclear','support','oppose','review']){
+ const d=await stanceReview([{...row,response,comparison:'  '}]);
+ assert.equal(d.reviewed_candidates,0);
+ assert.equal(d.accepted_candidates,0);
+ assert.equal(d.review_diagnostics[0].validation_failures.blank_comparison,1);
+}
