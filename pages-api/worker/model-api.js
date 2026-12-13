@@ -154,7 +154,12 @@ async function routeCases(first, second, focus = "", question = "", env = {}, ct
     }
   }
   const retrieved = Date.now();
-  const assessed = await reviewCompactAssignments(fullQuestion, result, env, fetch, ctx);
+  // Preserve the execution context receiver for cache writes.
+  const assessed = await reviewCompactAssignments(fullQuestion, result, env, fetch, {
+    spreadReview: true, ...(typeof ctx.waitUntil === 'function' ? {waitUntil: ctx.waitUntil.bind(ctx)} : {}),
+  });
+  assessed.submitted_candidates = assessed.accepted_candidates + assessed.rejected_candidates +
+    Math.max(0, assessed.uncertain_candidates - assessed.context_pending_candidates);
   const finished = Date.now();
   const timing = { retrieval_ms: Math.max(0, retrieved - started), review_ms: Math.max(0, finished - retrieved),
     planning_ms: planningMs, total_ms: Math.max(0, finished - started) };

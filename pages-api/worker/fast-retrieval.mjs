@@ -1,4 +1,4 @@
-import { makeRecallScorer, rankRecallQuestions, reviewCandidates, routingVersion, needsFullPlenaryContext } from './routing-core.mjs';
+import { normalize, makeRecallScorer, rankRecallQuestions, reviewCandidates, routingVersion, needsFullPlenaryContext } from './routing-core.mjs';
 
 // Reuse complete speeches only within uninterrupted runs. A missing speech
 // might be a new question; never attach a later reply across that gap.
@@ -41,7 +41,7 @@ export async function retrieveFastAssignments(plan, fetchNdl, since = '2001-01-0
   const excluded = new Set(options.excludeMeetings || []);
   const scoreRecall = makeRecallScorer(plan);
   const pool = new Map(), full = new Map(), searched = [], searchedQueries = [], errors = [];
-  let requests = 0, searchLimited = false, hitCount = 0, emptyLiteralResults = 0;
+  let literalIssue, requests = 0, searchLimited = false, hitCount = 0, emptyLiteralResults = 0;
   const queryTerms = [...new Set(plan.queries)].slice(0, 2);
   const records = () => [...contiguousMeetings([...pool.values()]).filter(m => !full.has(m.issueID)), ...full.values()];
   let sourceRevision = 0, sampledRevision = -1, sampledRows;
@@ -85,8 +85,24 @@ export async function retrieveFastAssignments(plan, fetchNdl, since = '2001-01-0
         const from = dates[0] && dates[0] > since ? dates[0] : since;
         try {
           requests++;
-          const expanded = await fetchNdl('meeting', { any: query, from, until: `${year}-12-31`, maximumRecords: '10',
-            ...(committees.length ? { nameOfMeeting: committees.join(' ') } : {}) });
+          // The last literal hit can be about a product only. If the first
+          // search was empty, retain actor + compound core + stated qualifier
+          // in the final meeting search, without inheriting a single hit's date.
+          const subject = plan.groups.filter(g => g.role !== 'requested_change');
+          const [actor, object, qualifier] = subject;
+          const focused = options.compactOnEmpty && !plan.recall_groups &&
+            !errors.length && !searchLimited && emptyLiteralResults === 1 &&
+            requests === 3 && subject.length === 3 && sourceRows.length === 1 &&
+            object.parts.length >= 3 && genericObjectTail.test(object.parts.at(-1)) &&
+            query === object.text && !normalize(sourceRows[0].speech).includes(qualifier.text)
+              ? [actor.text, object.parts.slice(-2).join(''), qualifier.text].join(' ') : '';
+          if (focused) {
+            literalIssue = sourceRows[0].issueID;
+            searchedQueries.push(focused);
+            searched.push(focused + '（会議・条件を保持）');
+          }
+          const expanded = await fetchNdl('meeting', { any: focused || query, from: focused ? since : from, until: `${year}-12-31`, maximumRecords: '10',
+            ...(!focused && committees.length ? { nameOfMeeting: committees.join(' ') } : {}) });
           searchLimited ||= Boolean(expanded.nextRecordPosition);
           for (const meeting of expanded.meetingRecord || []) if (!excluded.has(meeting.issueID)) {
             full.set(meeting.issueID, meeting); sourceRevision++;
@@ -116,7 +132,15 @@ export async function retrieveFastAssignments(plan, fetchNdl, since = '2001-01-0
   const review = sample();
   searchLimited ||= requests >= requestLimit && !sufficient(review) && queryTerms.length > searchedQueries.length;
   const meetingIds = [...new Set(records().map(m => m.issueID))];
+  // Counterfactual budget only where we have the original meeting in hand.
+  // Count the original distinct, reviewable seats before admitting new sources.
+  const baseline = new Set(review.filter(row => !row.ministry_pending &&
+    !needsFullPlenaryContext(row) && (!literalIssue || row.case_id.startsWith(literalIssue + ':')))
+    .map(row => JSON.stringify([row.case_id, row.ministry])));
+  const comparable = (!literalIssue || full.has(literalIssue)) && review.length < 96;
+  const seatBudget = comparable && baseline.size ? Math.min(24, baseline.size) : 24;
   return { shares: [], pairs: 0, evidence: [], candidates: [], review_candidates: review,
+    seat_budget: seatBudget,
     searched, searched_queries: searchedQueries, requests_used: requests,
     selection_runs: selectionRuns, selection_ms: selectionMs,
     retrieved_meetings: [...full.keys()], meetings_searched: meetingIds.length,
