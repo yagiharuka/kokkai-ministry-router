@@ -34,7 +34,7 @@ async function analyze(input){
  const phrases=policyPhrases(input);
  const lawTerm=phrases.length?lawSearchTerm(phrases[0]):'';
  const lawRequest=lawTerm?getJson(api+"jurisdiction?"+new URLSearchParams({term:lawTerm})).catch(()=>({matches:[],error:true})):Promise.resolve({matches:[]});
- const params={question:input,v:"20261213-88"};
+ const params={question:input,v:"20261213-89"};
  // Let the server's analysis cache report current wait and original timings.
  const cases=await getJson(api+"cases?"+new URLSearchParams(params),115000,{cache:'no-store'});
  // Supplementary laws must not delay the actual ministry result.
@@ -151,12 +151,18 @@ function bindDiagnosticCopy(text){
   }finally{if($('diagnostic-copy')===button)button.disabled=false;}
  });
 }
+function decisionSourceSection(items){
+ if(!items.length)return '';
+ const list=items.map(x=>'<article><div class="meta"><strong>'+escape(x.position)+'</strong><span>'+escape(x.date)+' · '+escape(x.meeting)+'</span></div><p>'+escape(x.sentence)+'</p><footer><span>'+escape(x.speaker)+'</span><a href="'+escape(x.url)+'" target="_blank" rel="noopener noreferrer">会議録の発言を見る ↗</a></footer></article>').join('');
+ return '<div class="examples"><h3>参考　「'+escape(items[0].topic)+'」に言及した答弁</h3><p class="caveat">AIが今回の問いへの直接の答弁として採用しなかった発言です。答弁者の肩書きと原文を確認できます。割合には含めていません。</p>'+list+'</div>';
+}
 function render(r){
  const reviewed=r.assessment_status==='reviewed';
  const shares=reviewed?r.shares||[]:[];
  const evidence=shares.length?r.evidence||[]:[];
  const pending=r.review_candidates||[];
  const attribution=reviewed&&Array.isArray(r.attribution_pending)?r.attribution_pending.slice(0,24):[];
+ const related=reviewed&&!shares.length&&Array.isArray(r.decision_sources)?r.decision_sources.filter(x=>x&&typeof x.sentence==='string'&&typeof x.topic==='string'&&x.sentence.includes(x.topic)&&/^https:\/\/kokkai\.ndl\.go\.jp\/txt\/[A-Za-z0-9]+\/\d+$/.test(x.url)).slice(0,3):[];
  let title='関連質疑での答弁割合',note='',count='';
  if(shares.length){
   count=r.pairs+'件の質疑から算出';
@@ -186,11 +192,15 @@ function render(r){
   title='判定が未完了で、担当候補はまだ絞れません';
   note='判定を終えた分では関連答弁を確認できませんでした。未完了分は不採用に含めていません。';
  }
+ if(related.length&&!attribution.length){
+  title='直接の答弁は未確認です。関連する発言があります';
+  note='同じ名称が含まれる答弁を参考に表示しています。質問案への回答や正式な所管を確認した件数には含めません。';
+ }
  const unresolved=Math.max(0,Number(r.uncertain_candidates||0)-Number(r.context_pending_candidates||0));
  const analyzedAt=Date.parse(r.analyzed_at||'');
  const saved=reviewed&&cachedResult(r)?'<p class="caveat">保存済みの結果を表示しています'+(Number.isFinite(analyzedAt)?'（'+escape(new Intl.DateTimeFormat('ja-JP',{timeZone:'Asia/Tokyo',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}).format(new Date(analyzedAt)))+' 検索）':'')+(r.assessment_partial||r.partial||unresolved?'。保留のある結果は短時間だけ再利用します。</p>':'。同じ質問の結果は最大24時間再利用します。</p>'):'';
- const engineMismatch=typeof r.routing_version==='string'&&/^\d{8}-\d{1,3}$/.test(r.routing_version)&&r.routing_version!=='20261213-88';
- const engineNotice=engineMismatch?'<p class="error" role="status">判定APIが旧版（'+escape(r.routing_version)+'）で、画面の最新版（20261213-88）と一致していません。新しい監査機能が有効でない可能性があります。Cloudflare側の配備を確認してください。</p>':'';
+ const engineMismatch=typeof r.routing_version==='string'&&/^\d{8}-\d{1,3}$/.test(r.routing_version)&&r.routing_version!=='20261213-89';
+ const engineNotice=engineMismatch?'<p class="error" role="status">判定APIが旧版（'+escape(r.routing_version)+'）で、画面の最新版（20261213-89）と一致していません。新しい監査機能が有効でない可能性があります。Cloudflare側の配備を確認してください。</p>':'';
  const limitedNotice=Array.isArray(r.review_diagnostics)&&r.review_diagnostics.some(row=>row?.error==='model_output_limit')?'<p class="error">AIの出力上限に達した組があります。未完了の候補は下の原文から確認できます。</p>':'';
  const incompleteNotice=r.assessment_partial?'<p class="error" role="status">一部のAI判定が未完了です。関連する答弁の取りこぼしがあり、未完了分は集計から除外しています。</p>':shares.length&&unresolved?'<p class="caveat" role="status">判定を保留した候補が '+unresolved+'件あります。以下の割合には含めていません。</p>':'';
  const shareHtml=shares.length?'<div class="shares">'+shares.map((s,i)=>'<div class="share"><div class="shareline"><strong><em>'+String(i+1).padStart(2,'0')+'</em>'+escape(s.ministry)+'</strong><b>'+s.percent+'%</b></div><div class="track"><div style="width:'+s.percent+'%"></div></div><small>根拠 '+s.count+'件</small></div>').join('')+'</div>':'';
@@ -203,7 +213,7 @@ function render(r){
  // Counts and error categories only: no prompts, generated text or secrets.
  const rows=diagnosticRows(r.review_diagnostics),diagnostic=diagnosticText(r,rows);
  $('results').setAttribute('data-review-diagnostics',JSON.stringify(rows));
- $('results').innerHTML=engineNotice+limitedNotice+incompleteNotice+'<div class="heading"><div><p class="eyebrow">分析結果</p><h2>'+title+'</h2></div><span>'+count+'</span></div>'+shareHtml+stats+saved+timingSection(r)+diagnosticSection(diagnostic)+'<p class="caveat">'+note+'</p>'+acceptedHtml+attributionHtml+pendingHtml+rejectedHtml+'<div id="law-results">'+lawSection(r)+'</div>'+(r.search_limited?'<p class="caveat">取得件数の上限に達しました。確認できた一部の事例です。</p>':'')+(r.assessment_partial?'<p class="caveat">未完了分は不採用件数に含めていません。</p>':'')+(r.unreviewed_candidates?'<p class="caveat">ほかに未判定の候補が '+Number(r.unreviewed_candidates)+'件あります。</p>':'')+(r.partial?'<p class="caveat">一部の会議録を取得できませんでした。</p>':'');
+ $('results').innerHTML=engineNotice+limitedNotice+incompleteNotice+'<div class="heading"><div><p class="eyebrow">分析結果</p><h2>'+title+'</h2></div><span>'+count+'</span></div>'+shareHtml+stats+saved+timingSection(r)+diagnosticSection(diagnostic)+'<p class="caveat">'+note+'</p>'+acceptedHtml+attributionHtml+decisionSourceSection(related)+pendingHtml+rejectedHtml+'<div id="law-results">'+lawSection(r)+'</div>'+(r.search_limited?'<p class="caveat">取得件数の上限に達しました。確認できた一部の事例です。</p>':'')+(r.assessment_partial?'<p class="caveat">未完了分は不採用件数に含めていません。</p>':'')+(r.unreviewed_candidates?'<p class="caveat">ほかに未判定の候補が '+Number(r.unreviewed_candidates)+'件あります。</p>':'')+(r.partial?'<p class="caveat">一部の会議録を取得できませんでした。</p>':'');
  bindDiagnosticCopy(diagnostic);
 
 }
