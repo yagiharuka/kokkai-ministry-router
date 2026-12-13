@@ -1,4 +1,4 @@
-import { rankRecallQuestions, reviewCandidates, routingVersion, needsFullPlenaryContext } from './routing-core.mjs';
+import { makeRecallScorer, rankRecallQuestions, reviewCandidates, routingVersion, needsFullPlenaryContext } from './routing-core.mjs';
 
 // Reuse complete speeches only within uninterrupted runs. A missing speech
 // might be a new question; never attach a later reply across that gap.
@@ -23,12 +23,25 @@ export function contiguousMeetings(speeches) {
   return runs;
 }
 
+// For an all-empty literal search on several long concepts, relax the
+// transport query, not the relevance rubric. Keep the actor, the object,
+// and the final qualifier in the same search; do not fall back to actor only.
+const genericObjectTail = /^(?:設備|設置|導入|事業|事例|施設|計画|制度|利用|活用)$/u;
+function compactContextQuery(plan) {
+  const [actor, object, qualifier] = plan.groups.filter(g => g.role !== 'requested_change');
+  if (!actor || !object || !qualifier || actor.parts.length < 2 || object.parts.length < 4 ||
+      !object.parts.slice(-2).every(term => genericObjectTail.test(term))) return '';
+  const terms = [actor.parts[0], object.parts.at(-3), qualifier.text];
+  return new Set(terms).size === 3 && terms.every(term => term?.length >= 2) ? terms.join(' ') : '';
+}
+
 export async function retrieveFastAssignments(plan, fetchNdl, since = '2001-01-01', options = {}) {
   const year = new Date().getUTCFullYear(), recentSince = `${year - 2}-01-01`;
   const requestLimit = Math.max(0, Math.min(3, options.maxRequests ?? 3));
   const excluded = new Set(options.excludeMeetings || []);
+  const scoreRecall = makeRecallScorer(plan);
   const pool = new Map(), full = new Map(), searched = [], searchedQueries = [], errors = [];
-  let requests = 0, searchLimited = false, hitCount = 0;
+  let requests = 0, searchLimited = false, hitCount = 0, emptyLiteralResults = 0;
   const queryTerms = [...new Set(plan.queries)].slice(0, 2);
   const records = () => [...contiguousMeetings([...pool.values()]).filter(m => !full.has(m.issueID)), ...full.values()];
   let sourceRevision = 0, sampledRevision = -1, sampledRows;
@@ -36,7 +49,7 @@ export async function retrieveFastAssignments(plan, fetchNdl, since = '2001-01-0
   const sample = () => {
     if (sampledRevision !== sourceRevision) {
       const started = Date.now();
-      sampledRows = reviewCandidates(records(), plan, 96);
+      sampledRows = reviewCandidates(records(), plan, 96, scoreRecall);
       sampledRevision = sourceRevision; selectionRuns++;
       selectionMs += Math.max(0, Date.now() - started);
     }
@@ -56,6 +69,7 @@ export async function retrieveFastAssignments(plan, fetchNdl, since = '2001-01-0
       const data = await fetchNdl('speech', { any: query, from: since, until: `${year}-12-31`, maximumRecords: '100' });
       searched.push(`${query}（${since.slice(0, 4)}–${year}）`); searchedQueries.push(query);
       hitCount += Number(data.numberOfRecords || data.speechRecord?.length || 0);
+      if (data.numberOfRecords === 0 && !(data.speechRecord?.length || 0)) emptyLiteralResults++;
       searchLimited ||= Boolean(data.nextRecordPosition);
       const sourceRows = (data.speechRecord || []).filter(speech => !excluded.has(speech.issueID));
       for (const speech of sourceRows) pool.set(speech.speechID, speech);
@@ -64,7 +78,7 @@ export async function retrieveFastAssignments(plan, fetchNdl, since = '2001-01-0
       // A few non-empty hits do not establish an adequate sample. Restore
       // missing turns first, then try the concise alternative if still thin.
       if (sourceRows.length && requests < requestLimit) {
-        const ranked = rankRecallQuestions(sourceRows, plan, 20);
+        const ranked = rankRecallQuestions(sourceRows, plan, 20, scoreRecall);
         const byId = new Map(sourceRows.map(s => [s.issueID, s]));
         const committees = [...new Set(ranked.map(([id]) => byId.get(id)?.nameOfMeeting).filter(name => name && name !== '本会議'))].slice(0, 3);
         const dates = sourceRows.map(s => s.date).filter(Boolean).sort();
@@ -81,6 +95,23 @@ export async function retrieveFastAssignments(plan, fetchNdl, since = '2001-01-0
         if (sufficient(sample())) break;
       }
     } catch (error) { errors.push(error instanceof Error ? error.message : '会議録APIを取得できませんでした。'); }
+  }
+  // A broad speech hit is not a complete question/answer pair. The
+  // meeting endpoint supplies the surrounding exchange in one bounded call.
+  if (options.compactOnEmpty && !errors.length && emptyLiteralResults === 2 && !searchLimited &&
+      searchedQueries.length === 2 && requests < requestLimit) {
+    const query = compactContextQuery(plan);
+    if (query && !queryTerms.includes(query)) {
+      try {
+        requests++;
+        const expanded = await fetchNdl('meeting', { any: query, from: since, until: `${year}-12-31`, maximumRecords: '10' });
+        searched.push(`${query}（${since.slice(0, 4)}–${year}）`); searchedQueries.push(query);
+        searchLimited ||= Boolean(expanded.nextRecordPosition);
+        for (const meeting of expanded.meetingRecord || []) if (!excluded.has(meeting.issueID)) {
+          full.set(meeting.issueID, meeting); sourceRevision++;
+        }
+      } catch (error) { errors.push(error instanceof Error ? error.message : '会議録APIを取得できませんでした。'); }
+    }
   }
   const review = sample();
   searchLimited ||= requests >= requestLimit && !sufficient(review) && queryTerms.length > searchedQueries.length;

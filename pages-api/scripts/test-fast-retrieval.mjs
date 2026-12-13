@@ -67,3 +67,67 @@ assert.equal(progressive.review_candidates.some(r=>r.case_id.startsWith('additio
 assert.equal(progressive.selection_runs,3,'Each newly retrieved pool must be rescored, without repeating the final sample');
 console.log('Contiguous-turn safety, consolidated retrieval, source deduplication and bounded expansion checks passed.');
 
+
+// All-empty literal searches can leave a budgeted request unused. Retrieve
+// full turns via three compact facets without modifying the scoring plan.
+const ev = makePlan('マンション共用部への電気自動車充電設備設置の合意形成を支援すべきではないか。');
+const evQuestion = speech(56, true, 'マンションへの電動車の充電設備設置について、管理組合の合意形成をどう支援しますか。');
+const evAnswer = { ...speech(57, false, '区分所有マンションで充電設備を設置する際の合意形成に、管理組合が使える事例を公開しています。'), speakerPosition: '国土交通省住宅局長' };
+const evCalls = [];
+const evFetch = async (path, parameters) => {
+  evCalls.push([path, parameters.any, parameters.maximumRecords]);
+  return path === 'meeting' ? { meetingRecord: [{ ...full, speechRecord: [evQuestion, evAnswer] }] } : {numberOfRecords: 0, speechRecord: []};
+};
+const evBefore = await retrieveFastAssignments(ev, evFetch);
+assert.equal(evBefore.review_candidates.length, 0);
+assert.equal(evBefore.requests_used, 2);
+evCalls.length = 0;
+const evAfter = await retrieveFastAssignments(ev, evFetch, undefined, { compactOnEmpty: true });
+assert.deepEqual(evCalls, [
+  ['speech','マンション共用部 電気自動車充電設備設置','100'],
+  ['speech','電気自動車充電設備設置','100'],
+  ['meeting','マンション 充電 合意形成','10'],
+]);
+assert.equal(evAfter.requests_used, 3);
+assert.equal(evAfter.review_candidates[0].url, evAnswer.speechURL);
+assert.equal(evAfter.review_candidates[0].ministry, '国土交通省');
+assert.deepEqual(evAfter.shares, [], 'A recovered candidate alone never votes');
+evCalls.length = 0;
+await retrieveFastAssignments(ev, evFetch, undefined, { compactOnEmpty: true, maxRequests: 2 });
+assert.equal(evCalls.length, 2);
+evCalls.length = 0;
+await retrieveFastAssignments(plan, evFetch, undefined, { compactOnEmpty: true });
+assert.equal(evCalls.length, 2, 'Short queries do not take a third call');
+let erroneousCalls = 0;
+const noRetryOnError = await retrieveFastAssignments(ev, async () => {
+  if (++erroneousCalls === 1) throw new Error('upstream failure');
+  return { numberOfRecords: 0, speechRecord: [] };
+}, undefined, { compactOnEmpty: true });
+assert.equal(noRetryOnError.requests_used, 2);
+assert.deepEqual(noRetryOnError.errors, ['upstream failure']);
+const seenNonempty = [];
+await retrieveFastAssignments(ev, async (path, p) => {
+  seenNonempty.push(p.any);
+  return {numberOfRecords: 1, speechRecord: []};
+}, undefined, { compactOnEmpty: true });
+assert.equal(seenNonempty.length, 2);
+const multipleTokensWithoutTail = { ...ev, groups: ev.groups.map((g, i) => i === 1 ? {...g,parts:['電気','自動車','二輪','小型','車両']} : g) };
+const unrelated = await retrieveFastAssignments(multipleTokensWithoutTail, async () => ({numberOfRecords: 0, speechRecord: []}), undefined, {compactOnEmpty:true});
+assert.equal(unrelated.requests_used, 2);
+const malformed = await retrieveFastAssignments(ev, async () => ({}), undefined, {compactOnEmpty:true});
+assert.equal(malformed.requests_used, 2, 'Missing count is not a verified empty search');
+
+console.log('Bounded all-empty compound-query recovery checks passed.');
+
+const {makeRecallScorer,rankRecallQuestions}=await import('../worker/routing-core.mjs');
+const memo=makeRecallScorer(plan);
+const firstHit=memo(q.speech);
+assert.ok(firstHit);
+assert.equal(memo(q.speech),firstHit,'Exact repeated text shares scoring only within the same retrieval');
+assert.notEqual(makeRecallScorer(plan)(q.speech),firstHit);
+assert.equal(makeRecallScorer(makePlan('金融制度を改善するべきではないか'))(q.speech),null);
+const unicodeAsk={...q,speech:q.speech.replace('。','。　\r\n')};
+assert.deepEqual(rankRecallQuestions([unicodeAsk,a,other],plan,20,memo),
+  rankRecallQuestions([unicodeAsk,a,other],plan,20));
+assert.deepEqual(reviewCandidates(contiguousMeetings([unicodeAsk,a,other]),plan,96,memo),
+  reviewCandidates(contiguousMeetings([unicodeAsk,a,other]),plan,96));

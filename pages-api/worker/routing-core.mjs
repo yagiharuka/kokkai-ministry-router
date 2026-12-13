@@ -1,5 +1,5 @@
 // Shared, policy-independent retrieval and turn alignment. No policy -> ministry rules.
-export const routingVersion = '20261019-82';
+export const routingVersion = '20261212-86';
 const words = new Intl.Segmenter('ja', { granularity: 'word' });
 const filler = new Set(['について','における','による','に関する','として','ため','政府','どのよう','どう','こと','もの','これ','それ','何','どこ','また','さらに','及び','並びに','より','から','ある','する','いる','れる','政策','対応','質問','現在','今後','我が国','日本','促進','推進','進める','検討','べき','では','ない','すべ','強化','必要','見直し','拡大','拡充','支援','改善','整備','充実','進め','いかが','でしょう','ます','ください','お願い','伺い','お伺い','お尋ね','対策','活躍']);
 export const normalize = value => String(value || '').normalize('NFKC').replace(/\s+/g, ' ').trim();
@@ -251,14 +251,31 @@ function recallPassage(value, plan) {
   }
   return best;
 }
+// Share exact speech scoring within one retrieval only. Later search rounds
+// can include identical speeches from the full meeting or an overlapping
+// query. Bound the memo; never reuse it for a different question.
+export function makeRecallScorer(plan) {
+  const results = new Map();
+  let storedChars = 0;
+  return value => {
+    if (results.has(value)) return results.get(value);
+    const result = recallPassage(value, plan);
+    if (typeof value === 'string' && value.length <= 32000 &&
+        storedChars + value.length <= 1_000_000 && results.size < 2048) {
+      results.set(value, result);
+      storedChars += value.length;
+    }
+    return result;
+  };
+}
 // Retrieval is deliberately permissive. Neither this score nor an exact word
 // match decides whether an answer belongs in the final ministry shares.
-export function rankRecallQuestions(speeches, plan, limit = 4) {
+export function rankRecallQuestions(speeches, plan, limit = 4, scoreRecall = value => recallPassage(value, plan)) {
   const byMeeting = new Map();
   for (const speech of speeches) {
     if (isChair(speech) || !speech.issueID || !speech.speechID) continue;
     if (!isQuestioner(speech) && !answeringMinistry(speech.speakerPosition, speech.speech)) continue;
-    const match = recallPassage(speech.speech, plan);
+    const match = scoreRecall(speech.speech);
     if (!match) continue;
     const isAsk = isQuestioner(speech);
     const score = match.score;
@@ -339,14 +356,14 @@ export function pairAnswers(meetings, plan, allowedQuestions = null) {
 }
 // Give the caller a wider set of actual question/answer turns. These are
 // evidence for a semantic reviewer, never automatically counted as matches.
-export function reviewCandidates(meetings, plan, limit = 12) {
+export function reviewCandidates(meetings, plan, limit = 12, scoreRecall = value => recallPassage(value, plan)) {
   const rows = new Map();
   for (const meeting of meetings) {
     const speeches = [...(meeting.speechRecord || [])].sort((a, b) => Number(a.speechOrder || 0) - Number(b.speechOrder || 0));
     for (let i = 0; i < speeches.length; i++) {
       const ask = speeches[i];
       if (!isQuestioner(ask)) continue;
-      const relevant = recallPassage(ask.speech, plan);
+      const relevant = scoreRecall(ask.speech);
       for (let j = i + 1; j < speeches.length; j++) {
         const reply = speeches[j];
         if (isQuestioner(reply)) break;
@@ -355,7 +372,7 @@ export function reviewCandidates(meetings, plan, limit = 12) {
         if (!ministry) continue;
         const answer = normalize(reply.speech);
         if (answer.length < 8 || (answer.length < 120 && /拍手|登壇/.test(answer))) continue;
-        const answerMatch = recallPassage(answer, plan);
+        const answerMatch = scoreRecall(reply.speech);
         if (!relevant && !answerMatch) continue;
         const excerpt = answerMatch || passages(answer)[0];
         const caseId = `${meeting.issueID || meeting.date}:${ask.speechID || ask.speechOrder || i}`;

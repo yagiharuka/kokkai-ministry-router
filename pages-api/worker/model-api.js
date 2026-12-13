@@ -5,6 +5,7 @@ import { runCacheWrite } from './background-cache.mjs';
 const frontendOrigin = "https://yagiharuka.github.io";
 const publicRoutingVersion = routingVersion;
 const analysisCacheSeconds = 86400;
+const pendingAnalysisCacheSeconds = 300;
 const rootPage = `<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="robots" content="noindex"><title>国会会議録API中継</title><p>検索画面は <a href="https://yagiharuka.github.io/kokkai-ministry-router/">GitHub Pages</a> です。</p></html>`;
 const departments = ["経済産業省", "厚生労働省", "文部科学省", "総務省", "財務省", "金融庁", "外務省", "法務省", "農林水産省", "国土交通省", "環境省", "防衛省", "デジタル庁", "こども家庭庁", "個人情報保護委員会"];
 const lawTitles = new Map([
@@ -57,6 +58,8 @@ async function requestNdl(path, parameters, diagnostic = {}) {
 // Cache public source responses only. Reuse never transfers another user's
 // question, interpretation, or ministry judgment into this request.
 const ndlCache = new Map(), ndlInFlight = new Map();
+const ndlEdgeMaxBytes = 5 * 1024 * 1024;
+const ndlMemoryMaxBytes = 2 * 1024 * 1024;
 let ndlCacheBytes = 0;
 async function fetchNdl(path, parameters, ctx = {}, diagnostic = {}) {
   const key = JSON.stringify([path, Object.entries(parameters).sort(([a], [b]) => a.localeCompare(b))]);
@@ -64,6 +67,7 @@ async function fetchNdl(path, parameters, ctx = {}, diagnostic = {}) {
   if (cached && cached.until > Date.now()) { diagnostic.cache = 'memory'; return cached.data; }
   if (cached) { ndlCache.delete(key); ndlCacheBytes -= cached.bytes; }
   if (ndlInFlight.has(key)) { diagnostic.cache = 'in_flight'; return ndlInFlight.get(key); }
+  let serializedChars;
   const pending = (async () => {
     // Cache API survives isolate restarts. Cache only public NDL source data,
     // with the complete search conditions as its key, not a topic label.
@@ -78,16 +82,24 @@ async function fetchNdl(path, parameters, ctx = {}, diagnostic = {}) {
     finally { diagnostic.cache_read_ms = Math.max(0, Date.now() - cacheStarted); }
     diagnostic.cache = 'miss';
     const data = await requestNdl(path, parameters, diagnostic);
-    if (edge && JSON.stringify(data).length < 2 * 1024 * 1024) {
-      diagnostic.cache_write_deferred = await runCacheWrite(() => edge.put(edgeKey,
-        Response.json(data, { headers: { 'cache-control': 'public, max-age=3600' } })), ctx);
+    const json = JSON.stringify(data);
+    serializedChars = json.length;
+    // Enforce a wire-byte limit independently of the more conservative
+    // per-entry memory limit. Most meeting text is multi-byte UTF-8.
+    if (edge && serializedChars <= ndlEdgeMaxBytes) {
+      const body = new TextEncoder().encode(json);
+      if (body.byteLength <= ndlEdgeMaxBytes) {
+        diagnostic.cache_write_deferred = await runCacheWrite(() => edge.put(edgeKey,
+          new Response(body, { headers: { 'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'public, max-age=3600' } })), ctx);
+      }
     }
     return data;
   })();
   ndlInFlight.set(key, pending);
   try {
-    const data = await pending, bytes = JSON.stringify(data).length * 2;
-    if (bytes <= 2 * 1024 * 1024) {
+    const data = await pending, bytes = (serializedChars ?? JSON.stringify(data).length) * 2;
+    if (bytes <= ndlMemoryMaxBytes) {
       while (ndlCache.size && (ndlCacheBytes + bytes > 12 * 1024 * 1024 || ndlCache.size >= 32)) {
         const oldest = ndlCache.keys().next().value;
         ndlCacheBytes -= ndlCache.get(oldest).bytes; ndlCache.delete(oldest);
@@ -115,7 +127,7 @@ async function routeCases(first, second, focus = "", question = "", env = {}, ct
     return { ...await reviewCompactAssignments(fullQuestion, empty, env, fetch, ctx), retrieval_rounds: 0 };
   }
   if (!directPlan.groups.length) throw new Error("質問案に具体的な対象や制度を含めてください。");
-  let result = await retrieveFastAssignments(directPlan, fetchSource), planStatus = 'direct', rounds = 1, planningMs = 0;
+  let result = await retrieveFastAssignments(directPlan, fetchSource, undefined, { compactOnEmpty: true }), planStatus = 'direct', rounds = 1, planningMs = 0;
   if (result.errors.length && !result.searched.length) throw new Error(result.errors[0]);
   // Search does not wait for an AI plan. Use a semantic rewrite only when the
   // original wording could not produce any actual question/answer candidates.
@@ -231,10 +243,16 @@ async function cachedRoute(first, second, focus, question, env, ctx = {}) {
     }
     if (routeCache.size >= 32) routeCache.delete(routeCache.keys().next().value);
     const now = Date.now();
-    const complete = result.assessment_status === 'reviewed' && !result.assessment_partial && !result.partial;
+    // A structurally correct uncertain decision is not an API failure, but
+    // it can still leave the ministry split unresolved. Keep a short memo
+    // for repeat clicks and let a later explicit search re-evaluate it.
+    // Permanently withheld plenary excerpts alone do not need another AI call.
+    const reviewablePending = (result.uncertain_candidates || 0) > (result.context_pending_candidates || 0);
+    const reviewed = result.assessment_status === 'reviewed' && !result.assessment_partial && !result.partial;
+    const complete = reviewed && !reviewablePending;
     const until = result.assessment_status === 'failed' ?
       (result.assessment_error === 'quota_exhausted' ? Math.min(now + 30000, quotaBlockedUntil) : now + 30000) :
-      now + (complete ? analysisCacheSeconds * 1000 : 30000);
+      now + (complete ? analysisCacheSeconds * 1000 : reviewed && reviewablePending ? pendingAnalysisCacheSeconds * 1000 : 30000);
     routeCache.set(key, { result, until });
     if (edgeKey && complete) {
       await runCacheWrite(() => edge.put(edgeKey, Response.json(result,

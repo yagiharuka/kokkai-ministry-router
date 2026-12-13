@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import {makePlan, diversifyCandidates} from '../worker/routing-core.mjs';
 import {sourceParts, reviewCompactAssignments} from '../worker/semantic-review.mjs';
 import worker from '../worker/model-api.js';
@@ -314,6 +315,49 @@ for (const patch of [{decision:'adopt'},{relation:'identical'},{comparison:'',de
  assert.equal(invalidJson.assessment_partial,true);
  assert.equal(invalidJson.review_diagnostics[0].invalid_fields,1);
 }
+
+// A real development excerpt and mocked decisions test the wiring, not the
+// model's accuracy. The research-time answer grounds the obstacle-removal
+// route even when the model's descriptions use different wording.
+const supportFixture = JSON.parse(await readFile(new URL('../evaluation/latency-regressions-20261014.json', import.meta.url), 'utf8'))
+ .cases.find(c => c.source.case_id === '122104080X00920260527:122104080X00920260527_095');
+const supportSource = supportFixture.source;
+for (const [activity, badScopeRef, expectedCalls, expectedPairs] of [
+ ['大学での基礎研究', false, 1, 1],
+ ['大学での研究・産学連携', false, 2, 1],
+ ['大学での研究・産学連携', true, 2, 0],
+]) {
+ const prompts=[];
+ const output=await reviewCompactAssignments(supportFixture.proposed_question,result([supportSource]), {...env,AI:{run:async(_,p)=>{
+  prompts.push(p.messages[0].content);
+  const [entry]=JSON.parse(p.messages[1].content).candidates;
+  const scoped=p.reasoning_effort==='low';
+  const q=Object.keys(entry.source_question).find(k=>entry.source_question[k].includes('アカデミアにおける研究開発の課題'));
+  const a=Object.keys(entry.source_answer).find(k=>entry.source_answer[k].includes('研究時間を確保'));
+  return {response:{reviews:[{id:entry.id,beneficiary:'大学等の研究者',activity,relation:'same',
+   comparison:'産学連携を大学が組織で担う体制を整えて研究者の研究時間を確保する',
+   decision:'accept',q,a:scoped&&badScopeRef?'v1a999':a}]}};
+ }}});
+ assert.equal(prompts.length,expectedCalls,'Keep the existing lexical secondary check and request budget');
+ assert.equal(output.pairs,expectedPairs);
+ for (const prompt of prompts) {
+  assert.ok(prompt.includes('①対象の活動を直接支える取組'));
+  assert.ok(prompt.includes('②同じ対象の活動を妨げる具体的な障壁を減らす取組'));
+  assert.ok(prompt.includes('質問の論点→政府の具体策・方針→その活動への想定効果'));
+  assert.ok(prompt.includes('特定の制度・措置・対象範囲の指定はどちらでも維持'));
+ }
+ if (expectedPairs) {
+  const [evidence]=output.evidence;
+  assert.equal(evidence.url,supportSource.url);
+  assert.ok(supportSource.question.includes(evidence.question_evidence));
+  assert.ok(supportSource.answer.includes(evidence.answer_evidence));
+  assert.ok(evidence.answer_evidence.includes('研究時間を確保'));
+ } else {
+  assert.equal(output.uncertain_candidates,1,'Invented scope citation cannot enter shares');
+  assert.deepEqual(output.shares,[]);
+ }
+}
+console.log('Support evidence paths: real research-time excerpt, optional lexical scope, fixed call counts and quote ownership passed with mocked decisions.');
 
 // Public request path: source retrieval starts without an AI planning call,
 // adjacent full source turns are reviewed, and the identical question is cached.
