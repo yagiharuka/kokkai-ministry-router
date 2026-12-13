@@ -34,7 +34,7 @@ async function analyze(input){
  const phrases=policyPhrases(input);
  const lawTerm=phrases.length?lawSearchTerm(phrases[0]):'';
  const lawRequest=lawTerm?getJson(api+"jurisdiction?"+new URLSearchParams({term:lawTerm})).catch(()=>({matches:[],error:true})):Promise.resolve({matches:[]});
- const params={question:input,v:"20261213-89"};
+ const params={question:input,v:"20261213-90"};
  // Let the server's analysis cache report current wait and original timings.
  const cases=await getJson(api+"cases?"+new URLSearchParams(params),115000,{cache:'no-store'});
  // Supplementary laws must not delay the actual ministry result.
@@ -83,7 +83,7 @@ function diagnosticRows(value){
   const usage=timingObject(source.usage);
   for(const key of ['input_tokens','output_tokens'])if(Number.isSafeInteger(usage?.[key])&&usage[key]>=0)row[key]=usage[key];
   if(errors.has(source.error))row.error=source.error;
-  if(['compact_json_v3','scope_json_v3'].includes(source.output_format))row.output_format=source.output_format;
+  if(['compact_json_v3','scope_json_v3','proposal_v1','proposal_scope_v1'].includes(source.output_format))row.output_format=source.output_format;
   const failures=timingObject(source.validation_failures);
   for(const key of ['missing_semantic_fields','missing_accepted_refs','unknown_fields','non_string_fields','invalid_row','blank_comparison','long_comparison','invalid_decision','invalid_relation','blank_accepted_roles_or_refs','unknown_accepted_refs']){
    if(Number.isSafeInteger(failures?.[key])&&failures[key]>=0)(row.validation_failures||={})[key]=failures[key];
@@ -119,7 +119,7 @@ function diagnosticText(r,rows){
    '生成上限：'+metric(row.output_token_limit,'トークン')+'（実消費量ではありません）',
    'AI待ち時間：'+(reused?'今回は未実行。元の時間は取得できません。':metric(row.model_ms,'ms')));
   if(!cached)lines.push('キャッシュ読出：'+metric(row.cache_read_ms,'ms')+' / バッチ全体：'+metric(row.total_ms,'ms'));
-  if(row.output_format)lines.push('判定段階：'+(row.output_format==='scope_json_v3'?'対象の追加確認':'初回判定'));
+  if(row.output_format)lines.push('判定段階：'+(row.output_format==='proposal_v1'?'提案への応答':row.output_format==='proposal_scope_v1'?'提案の対象を追加確認':row.output_format==='scope_json_v3'?'対象の追加確認':'初回判定'));
   if(!cached&&Number.isSafeInteger(row.started_after_ms))lines.push('AI判定段階の開始から：'+metric(row.started_after_ms,'ms')+'後に開始');
   for(const [key,label] of [['returned','返却された判定行'],['unknown_id','未知の候補ID'],['duplicate_id','重複した候補ID'],['invalid_shape','行形式の不正'],['invalid_fields','項目・根拠の不正'],['omitted_unused_refs','未使用の引用欄を補完']]){
    if(Number.isSafeInteger(row[key]))lines.push(label+'：'+metric(row[key],'件'));
@@ -241,8 +241,8 @@ function render(r){
  const unresolved=Math.max(0,Number(r.uncertain_candidates||0)-Number(r.context_pending_candidates||0));
  const analyzedAt=Date.parse(r.analyzed_at||'');
  const saved=reviewed&&cachedResult(r)?'<p class="caveat">保存済みの結果を表示しています'+(Number.isFinite(analyzedAt)?'（'+escape(new Intl.DateTimeFormat('ja-JP',{timeZone:'Asia/Tokyo',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}).format(new Date(analyzedAt)))+' 検索）':'')+(r.assessment_partial||r.partial||unresolved?'。保留のある結果は短時間だけ再利用します。</p>':'。同じ質問の結果は最大24時間再利用します。</p>'):'';
- const engineMismatch=typeof r.routing_version==='string'&&/^\d{8}-\d{1,3}$/.test(r.routing_version)&&r.routing_version!=='20261213-89';
- const engineNotice=engineMismatch?'<p class="error" role="status">判定APIが旧版（'+escape(r.routing_version)+'）で、画面の最新版（20261213-89）と一致していません。新しい監査機能が有効でない可能性があります。Cloudflare側の配備を確認してください。</p>':'';
+ const engineMismatch=typeof r.routing_version==='string'&&/^\d{8}-\d{1,3}$/.test(r.routing_version)&&r.routing_version!=='20261213-90';
+ const engineNotice=engineMismatch?'<p class="error" role="status">判定APIが旧版（'+escape(r.routing_version)+'）で、画面の最新版（20261213-90）と一致していません。新しい監査機能が有効でない可能性があります。Cloudflare側の配備を確認してください。</p>':'';
  const limitedNotice=Array.isArray(r.review_diagnostics)&&r.review_diagnostics.some(row=>row?.error==='model_output_limit')?'<p class="error">AIの出力上限に達した組があります。未完了の候補は下の原文から確認できます。</p>':'';
  const incompleteNotice=r.assessment_partial?'<p class="error" role="status">一部のAI判定が未完了です。関連する答弁の取りこぼしがあり、未完了分は集計から除外しています。</p>':shares.length&&unresolved?'<p class="caveat" role="status">判定を保留した候補が '+unresolved+'件あります。以下の割合には含めていません。</p>':'';
  const shareHtml=shares.length?'<div class="shares">'+shares.map((s,i)=>'<div class="share"><div class="shareline"><strong><em>'+String(i+1).padStart(2,'0')+'</em>'+escape(s.ministry)+'</strong><b>'+s.percent+'%</b></div><div class="track"><div style="width:'+s.percent+'%"></div></div><small>根拠 '+s.count+'件</small></div>').join('')+'</div>':'';

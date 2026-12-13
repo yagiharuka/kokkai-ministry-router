@@ -37,16 +37,15 @@ const rows=reviewCandidates([{issueID:'fixture',date:'2026-10-20',nameOfMeeting:
 ]}],makePlan(prompt));
 assert.equal(rows.length,1);
 assert.equal(rows[0].ministry_pending,true);
-for (const ref of ['v1a1','v99a99']) {
+for (const ref of ['a1','a99']) {
  const mock={CLOUDFLARE_WORKERS_PLAN:'free',AI:{run:async()=>({response:{reviews:[{
-  id:'c1',q:'q1',a:ref,beneficiary:'高校授業料無償化制度',activity:'就学支援',
-  relation:'same',comparison:'制度の効果を検証して見直す方針',decision:'accept'
+  id:'c1',q:'q1',a:ref,topic:'高校授業料無償化制度',comparison:'制度の効果を検証して見直す方針',response:'review'
  }]}})}};
  const d=await reviewCompactAssignments(prompt,{review_candidates:rows},mock,fetch,{spreadReview:true});
  assert.deepEqual(d.shares,[]);
  assert.equal(d.pairs,0);
- assert.equal(d.attribution_pending?.length||0,ref==='v1a1'?1:0);
- assert.equal(d.reviewed_candidates,ref==='v1a1'?1:0);
+ assert.equal(d.attribution_pending?.length||0,ref==='a1'?1:0);
+ assert.equal(d.reviewed_candidates,ref==='a1'?1:0);
 }
 const trace=[];
 const plan=makePlan('マンションのEV充電設備の合意形成をどう支援するか');
@@ -74,7 +73,7 @@ assert.equal(decisionSources('高校授業料無償化制度の効果を教え�
 const calls=[];
 const allNo={CLOUDFLARE_WORKERS_PLAN:'free',AI:{run:async(_,p)=>{
   calls.push(p.messages[0].content);
-  return {response:{reviews:[{id:'c1',beneficiary:'',activity:'',comparison:'制度の見直しを説明',relation:'different',decision:'reject',q:'',a:''}]}};
+  return {response:{reviews:[{id:'c1',topic:'授業料',comparison:'制度の見直しを説明',response:'other',q:'',a:''}]}};
 }}};
 const audit=await reviewCompactAssignments(prompt,{review_candidates:rows},allNo,fetch,{spreadReview:true});
 assert.ok(calls[0].includes('賛成・反対は不問'));
@@ -84,3 +83,51 @@ assert.equal(audit.accepted_candidates,0);
 assert.deepEqual(audit.shares,[]);
 assert.equal(calls.length,1);
 console.log('Decision questions retain source references without overriding a negative judgment.');
+
+// Proposal replies use a separate, shorter output contract. Ensure reply
+// selection, cached wire rows and assignment remain independent.
+const question='地域交通助成制度を廃止すべきでは';
+const record = {case_id:'fixture:10',question:'地域交通助成制度の利用件数は。地域交通助成制度をやめるべきでは。',
+  answer:'先月は千人です。',position:'国土交通大臣',ministry:'国土交通省',
+  url:'https://kokkai.ndl.go.jp/txt/fixture/20',meeting:'委員会'};
+const later = {...record,answer:'地域交通助成制度も見直しの対象です。',url:'https://kokkai.ndl.go.jp/txt/fixture/22'};
+const row = {id:'c1',topic:'地域交通助成制度',comparison:'助成の廃止提案を受けて見直しの対象と明言。',response:'review',q:'q2',a:'a2'};
+async function stanceReview(reviews) {
+ const requests=[];
+ const env={CLOUDFLARE_WORKERS_PLAN:'free',AI:{run:async(_,payload)=>{
+   requests.push(payload);
+   return {response:{reviews}};
+ }}};
+ const result=await reviewCompactAssignments(question,{review_candidates:[record,later]},env,fetch,{spreadReview:true});
+ assert.equal(requests.length,1);
+ assert.ok(!requests[0].messages[0].content.includes('beneficiary'));
+ const c=JSON.parse(requests[0].messages[1].content).candidates[0];
+ assert.deepEqual(c.focus,{q:['q2'],a:['a2']});
+ assert.equal(c.source_answer.a2,later.answer);
+ return result;
+}
+for(const response of ['support','oppose','review']){
+ const result=await stanceReview([{...row,response}]);
+ assert.equal(result.evidence[0].url,later.url);
+ assert.equal(result.evidence[0].answer_evidence,later.answer);
+ assert.equal(result.evidence[0].question_evidence,'地域交通助成制度をやめるべきでは。');
+ assert.equal(result.reviewed_candidates,1);
+}
+for(const response of ['other','unclear']){
+ const result=await stanceReview([{...row,response,q:'',a:''}]);
+ assert.equal(result.accepted_candidates,0);
+ assert.equal(result.reviewed_candidates,1);
+ assert.equal(result.rejected_candidates,Number(response==='other'));
+}
+for(const changes of [{q:'q9'},{a:'a3'},{a:'v1a1'},{q:'a2'},{q:''},{a:''},{topic:''},{response:'accept'},{q:2},{extra:'x'}]){
+ const result=await stanceReview([{...row,...changes}]);
+ assert.equal(result.accepted_candidates,0);
+ assert.equal(result.reviewed_candidates,0);
+ assert.equal(result.uncertain_candidates,1);
+ assert.ok(result.assessment_partial);
+}
+assert.equal((await stanceReview([row,row])).accepted_candidates,0);
+console.log('Proposal response classes, incorrect citations, duplicate IDs and later-answer ownership passed.');
+
+assert.equal((await stanceReview([{id:'c1'},row])).accepted_candidates,0);
+assert.equal((await stanceReview([row])).review_diagnostics[0].output_format,'proposal_v1');
