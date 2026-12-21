@@ -15,6 +15,15 @@ assert.equal(makePlan(prompt, ['犬猫', '販売']).queries[0], '犬猫 販売',
 assert.deepEqual(makePlan('教員の長時間労働を是正すべきではないか').queries.slice(0, 2), ['教員 長時間労働', '長時間労働']);
 assert.deepEqual(makePlan('スタートアップ分野の女性活躍を推進するべきではないか').queries.slice(0, 2), ['スタートアップ 女性', 'スタートアップ']);
 assert.ok(makePlan('研究開発税制の拡充を検討すべきではないか').queries.every(q => q.includes('研究開発税制')));
+const abbreviatedTaxQuestion = '研究開発税制の戦略技術型をすすめるべきではないか';
+const taxPlan = makePlan(abbreviatedTaxQuestion);
+const formalTaxPlan = makePlan('研究開発税制の戦略技術領域型を進めるべきではないか');
+assert.equal(taxPlan.question, abbreviatedTaxQuestion);
+assert.deepEqual(taxPlan.groups, formalTaxPlan.groups);
+assert.deepEqual(taxPlan.queries, formalTaxPlan.queries);
+assert.equal(taxPlan.queries[0], '研究開発税制 戦略技術');
+assert.ok(scorePassage('研究開発税制の戦略技術領域型の実効性についてお伺いします。', taxPlan).supported);
+assert.ok(!scorePassage('研究開発税制の一般型の控除率についてお伺いします。', taxPlan).supported);
 
 const coverage = (term, text) => scorePassage(normalize(text), { groups: [{ text: term, parts: [term] }] }).hits[0].coverage;
 for (const text of ['ペットボトル', 'ペットボトル販売のあり方', 'カーペット']) assert.equal(coverage('ペット', text), 0, text);
@@ -33,6 +42,16 @@ const meeting = item => ({ issueID: item.id, date: item.date, nameOfMeeting: ite
   { issueID: item.id, speechID: item.id + '_q', speechOrder: 1, speakerGroup: '会派', speech: item.question, speechURL: item.url },
   { issueID: item.id, speechID: item.id + '_a', speechOrder: 2, speaker: item.speaker, speakerPosition: item.position, speech: item.answer, speechURL: item.url },
 ] });
+const strategyDebate = meeting({
+  id: '122114080X01020260611', date: '2026-06-11', meeting: '経済産業委員会',
+  url: 'https://kokkai.ndl.go.jp/txt/122114080X01020260611/13', speaker: '菊川人吾', position: '経済産業省イノベーション・環境局長',
+  question: '続きましては、研究開発税制の戦略技術領域型の実効性についてお伺いします。',
+  answer: '今御指摘ありました戦略技術領域型でございますが、それを包み込む全体の、研究開発税制全体のところにおけます令和六年度の適用件数、約一万八千件ございます。',
+});
+const taxCandidates = reviewCandidates([strategyDebate], taxPlan, 24);
+assert.equal(taxCandidates.length, 1);
+assert.equal(taxCandidates[0].url, 'https://kokkai.ndl.go.jp/txt/122114080X01020260611/13');
+
 const real = reviewCandidates(excerpts.map(meeting), plan, 96);
 assert.equal(real.length, 2, 'Both independently sourced debates must reach review');
 for (const item of excerpts) {
