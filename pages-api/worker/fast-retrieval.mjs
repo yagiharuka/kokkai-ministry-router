@@ -1,4 +1,4 @@
-import { normalize, makeRecallScorer, rankRecallQuestions, reviewCandidates, routingVersion, needsFullPlenaryContext } from './routing-core.mjs';
+import { normalize, facetQuery, makeRecallScorer, rankRecallQuestions, reviewCandidates, routingVersion, needsFullPlenaryContext } from './routing-core.mjs';
 
 // Reuse complete speeches only within uninterrupted runs. A missing speech
 // might be a new question; never attach a later reply across that gap.
@@ -42,21 +42,25 @@ export async function retrieveFastAssignments(plan, fetchNdl, since = '2001-01-0
   const scoreRecall = makeRecallScorer(plan);
   const pool = new Map(), full = new Map(), searched = [], searchedQueries = [], errors = [];
   let literalIssue, requests = 0, searchLimited = false, hitCount = 0, emptyLiteralResults = 0;
-  const queryTerms = [...new Set(plan.queries)].slice(0, 2);
+  const focusedQuery = options.compactOnEmpty && !compactContextQuery(plan) ? facetQuery(plan) : '';
+  const preserveFacets = Boolean(focusedQuery);
+  const queryTerms = preserveFacets
+    ? [...new Set([plan.groups.filter(group => group.role !== 'requested_change').map(group => group.text).join(' '), focusedQuery])]
+    : [...new Set(plan.queries)].slice(0, 2);
   const records = () => [...contiguousMeetings([...pool.values()]).filter(m => !full.has(m.issueID)), ...full.values()];
   let sourceRevision = 0, sampledRevision = -1, sampledRows;
   let selectionRuns = 0, selectionMs = 0;
   const sample = () => {
     if (sampledRevision !== sourceRevision) {
       const started = Date.now();
-      sampledRows = reviewCandidates(records(), plan, 96, scoreRecall);
+      sampledRows = reviewCandidates(records(), plan, 96, scoreRecall, { prioritizeFocus: preserveFacets });
       sampledRevision = sourceRevision; selectionRuns++;
       selectionMs += Math.max(0, Date.now() - started);
     }
     return sampledRows;
   };
   const sufficient = rows => {
-    const stronger = rows.filter(row => row.retrieval_score >= .75 && !needsFullPlenaryContext(row));
+    const stronger = rows.filter(row => (preserveFacets ? row.focus_evidence : row.retrieval_score >= .75) && !needsFullPlenaryContext(row));
     return new Set(stronger.map(row => row.case_id)).size >= 12 &&
       new Set(stronger.map(row => row.case_id.split(':')[0])).size >= 3;
   };
@@ -75,10 +79,13 @@ export async function retrieveFastAssignments(plan, fetchNdl, since = '2001-01-0
       for (const speech of sourceRows) pool.set(speech.speechID, speech);
       if (sourceRows.length) sourceRevision++;
       if (sufficient(sample())) break;
+      // Spend the remaining requests on alternate wording and its complete
+      // meetings, instead of filling the review pool from an actor-only query.
+      if (preserveFacets && query !== focusedQuery) continue;
       // A few non-empty hits do not establish an adequate sample. Restore
       // missing turns first, then try the concise alternative if still thin.
-      if (sourceRows.length && requests < requestLimit) {
-        const ranked = rankRecallQuestions(sourceRows, plan, 20, scoreRecall);
+      if ((sourceRows.length || preserveFacets) && requests < requestLimit) {
+        const ranked = preserveFacets ? [] : rankRecallQuestions(sourceRows, plan, 20, scoreRecall);
         const byId = new Map(sourceRows.map(s => [s.issueID, s]));
         const committees = [...new Set(ranked.map(([id]) => byId.get(id)?.nameOfMeeting).filter(name => name && name !== '本会議'))].slice(0, 3);
         const dates = sourceRows.map(s => s.date).filter(Boolean).sort();
@@ -101,8 +108,9 @@ export async function retrieveFastAssignments(plan, fetchNdl, since = '2001-01-0
             searchedQueries.push(focused);
             searched.push(focused + '（会議・条件を保持）');
           }
-          const expanded = await fetchNdl('meeting', { any: focused || query, from: focused ? since : from, until: `${year}-12-31`, maximumRecords: '10',
-            ...(!focused && committees.length ? { nameOfMeeting: committees.join(' ') } : {}) });
+          if (preserveFacets) searched.push(query + '（会議・条件を保持）');
+          const expanded = await fetchNdl('meeting', { any: focused || query, from: focused || preserveFacets ? since : from, until: `${year}-12-31`, maximumRecords: '10',
+            ...(!focused && !preserveFacets && committees.length ? { nameOfMeeting: committees.join(' ') } : {}) });
           searchLimited ||= Boolean(expanded.nextRecordPosition);
           for (const meeting of expanded.meetingRecord || []) if (!excluded.has(meeting.issueID)) {
             full.set(meeting.issueID, meeting); sourceRevision++;

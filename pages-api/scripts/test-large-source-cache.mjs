@@ -49,7 +49,7 @@ for (const [test,raw,pad,eligible] of [
   const second=(await import('../worker/model-api.js?second='+test)).default;
   liveFetch=0;
   const b=await (await second.fetch(req(),env)).json();
-  assert.equal(b.source_diagnostics[1].cache,eligible?'edge':'miss');
+  assert.equal(b.source_diagnostics.find(row=>row.resource==='meeting')?.cache,eligible?'edge':'miss');
   assert.equal(liveFetch,eligible?0:1);
   for (const k of ['searched_queries','retrieved_candidates','review_candidates','pairs','shares'])
     assert.deepEqual(b[k],a[k]);

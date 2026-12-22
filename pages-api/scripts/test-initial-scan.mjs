@@ -66,7 +66,7 @@ for (const query of new Set([...queries,...fixtures.map(f=>f.proposed_question)]
 const fastSource=await readFile(new URL('../worker/fast-retrieval.mjs',import.meta.url),'utf8');
 const baselineURL=new URL('./fixtures/routing-core-v79.mjs',import.meta.url).href;
 assert.ok(fastSource.includes("from './routing-core.mjs';"));
-const oldFast=await import('data:text/javascript;base64,'+Buffer.from(fastSource.replace("makeRecallScorer, ", "").replace("const scoreRecall = makeRecallScorer(plan);", "const scoreRecall = undefined;").replace("from './routing-core.mjs';",`from '${baselineURL}';`)).toString('base64'));
+const oldFast=await import('data:text/javascript;base64,'+Buffer.from(fastSource.replace("facetQuery, makeRecallScorer, ", "").replace("const scoreRecall = makeRecallScorer(plan);", "const scoreRecall = undefined;").replace("from './routing-core.mjs';",`from '${baselineURL}';`)).toString('base64'));
 for (const query of queries.slice(0,4)) {
  const plan=after.makePlan(query), traceA=[],traceB=[];
  const fake=trace=>async(resource,params)=>{trace.push({resource,params});return resource==='speech'?

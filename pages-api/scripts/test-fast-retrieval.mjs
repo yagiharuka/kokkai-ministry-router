@@ -97,7 +97,8 @@ await retrieveFastAssignments(ev, evFetch, undefined, { compactOnEmpty: true, ma
 assert.equal(evCalls.length, 2);
 evCalls.length = 0;
 await retrieveFastAssignments(plan, evFetch, undefined, { compactOnEmpty: true });
-assert.equal(evCalls.length, 2, 'Short queries do not take a third call');
+assert.equal(evCalls.length, 3, 'A thin multi-facet query uses its last request to restore complete turns');
+assert.ok(evCalls.every(call => call[1].includes('長時間') && call[1].includes('教員')));
 let erroneousCalls = 0;
 const noRetryOnError = await retrieveFastAssignments(ev, async () => {
   if (++erroneousCalls === 1) throw new Error('upstream failure');
@@ -118,6 +119,29 @@ const malformed = await retrieveFastAssignments(ev, async () => ({}), undefined,
 assert.equal(malformed.requests_used, 2, 'Missing count is not a verified empty search');
 
 console.log('Bounded all-empty compound-query recovery checks passed.');
+
+const focusedQuestion = '賃上げ税制のEBPMを進めるべき';
+const focusedPlan = makePlan(focusedQuestion);
+const noisy = Array.from({length:30}, (_, i) => {
+  const order = 2 * i + 1, issue = 'general-' + i % 3;
+  return [speech(order, true, '賃上げ税制のEBPMについて伺います。', issue),
+    speech(order + 1, false, '賃上げ税制では控除率の仕組みを説明いたします。', issue)];
+}).flat();
+const policyQuestion = speech(109, true, '賃上げ促進税制について総務省、財務省でそれぞれ評価、検証しておられるというふうに思いますが、その結果について端的にお示しいただきたいと思います。', '121314370X00520240322');
+const policyAnswer = {...speech(111, false, '今回の賃上げ促進税制の見直しに当たりましては、法人税のＥＢＰＭに関する勉強会を開催いたしまして、有識者の方々から助言をいただきまして、現行の税制の政策効果について、令和四年度の申告実績に基づきまして統計的、計量的な分析を行っております。', policyQuestion.issueID), speakerPosition:'財務省主税局長'};
+const adjacentReply = {...speech(110, false, '税制改正要望の政策評価の内容を点検しております。', policyQuestion.issueID), speakerPosition:'総務省大臣官房審議官'};
+const focusedCalls = [];
+const recovered = await retrieveFastAssignments(focusedPlan, async (resource, params) => {
+  focusedCalls.push([resource, params.any]);
+  if (focusedCalls.length === 1) return { speechRecord: noisy };
+  if (resource === 'speech') return { speechRecord: [policyAnswer] };
+  return { meetingRecord: [{ issueID: policyQuestion.issueID, date:policyQuestion.date, speechRecord:[policyQuestion, adjacentReply, policyAnswer] }] };
+}, undefined, { compactOnEmpty: true });
+assert.deepEqual(focusedCalls, [['speech','賃上げ税制 EBPM'],['speech','賃上げ 税制 EBPM'],['meeting','賃上げ 税制 EBPM']]);
+assert.equal(recovered.review_candidates[0].url, policyAnswer.speechURL);
+assert.equal(recovered.review_candidates[0].question_url, policyQuestion.speechURL);
+assert.equal(recovered.review_candidates[0].screening, 'unverified');
+assert.deepEqual(recovered.shares, []);
 
 const {makeRecallScorer,rankRecallQuestions}=await import('../worker/routing-core.mjs');
 const memo=makeRecallScorer(plan);

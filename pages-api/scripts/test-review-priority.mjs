@@ -57,7 +57,8 @@ await retrieveFastAssignments(plan,async(kind,args)=>{
 },undefined,{compactOnEmpty:true});
 assert.equal(trace.length,3);
 assert.equal(trace[2][0],'meeting');
-assert.equal(trace[2][1].any,'マンション 充電設備 合意形成');
+assert.equal(trace[2][1].any,'マンション EV 充電 設備 合意 形成');
+assert.equal(trace[0][1].any,'マンション EV充電設備 合意形成');
 assert.equal(trace[2][1].nameOfMeeting,undefined);
 assert.equal(trace[2][1].from,'2001-01-01');
 console.log('Stable review order, output-limit isolation, attribution and focused retrieval passed offline.');
