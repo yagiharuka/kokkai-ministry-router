@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { makePlan, normalize, scorePassage, reviewCandidates, diversifyCandidates, retrieveAssignments } from '../worker/routing-core.mjs';
+import { makePlan, facetQuery, normalize, scorePassage, reviewCandidates, diversifyCandidates, retrieveAssignments } from '../worker/routing-core.mjs';
 import { retrieveFastAssignments } from '../worker/fast-retrieval.mjs';
 
 const prompt = 'ペットの生体販売のあり方を見直すべきではないか';
@@ -17,11 +17,9 @@ assert.deepEqual(makePlan('スタートアップ分野の女性活躍を推進�
 assert.ok(makePlan('研究開発税制の拡充を検討すべきではないか').queries.every(q => q.includes('研究開発税制')));
 const abbreviatedTaxQuestion = '研究開発税制の戦略技術型をすすめるべきではないか';
 const taxPlan = makePlan(abbreviatedTaxQuestion);
-const formalTaxPlan = makePlan('研究開発税制の戦略技術領域型を進めるべきではないか');
 assert.equal(taxPlan.question, abbreviatedTaxQuestion);
-assert.deepEqual(taxPlan.groups, formalTaxPlan.groups);
-assert.deepEqual(taxPlan.queries, formalTaxPlan.queries);
-assert.equal(taxPlan.queries[0], '研究開発税制 戦略技術');
+assert.equal(taxPlan.queries[0], '研究開発税制 戦略技術型');
+assert.equal(facetQuery(taxPlan), '研究 開発 税制 戦略 技術');
 assert.ok(scorePassage('研究開発税制の戦略技術領域型の実効性についてお伺いします。', taxPlan).supported);
 assert.ok(!scorePassage('研究開発税制の一般型の控除率についてお伺いします。', taxPlan).supported);
 

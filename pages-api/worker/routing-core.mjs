@@ -1,5 +1,5 @@
 // Shared, policy-independent retrieval and turn alignment. No policy -> ministry rules.
-export const routingVersion = '20261221-93';
+export const routingVersion = '20261222-94';
 const words = new Intl.Segmenter('ja', { granularity: 'word' });
 const filler = new Set(['について','における','による','に関する','として','ため','政府','どのよう','どう','こと','もの','これ','それ','何','どこ','また','さらに','及び','並びに','より','から','ある','する','いる','れる','政策','対応','質問','現在','今後','我が国','日本','促進','推進','進める','検討','べき','では','ない','すべ','強化','必要','見直し','拡大','拡充','支援','改善','整備','充実','進め','いかが','でしょう','ます','ください','お願い','伺い','お伺い','お尋ね','対策','活躍']);
 export const normalize = value => String(value || '').normalize('NFKC').replace(/\s+/g, ' ').trim();
@@ -57,7 +57,7 @@ function firstOccurrence(text, term) {
   return -1;
 }
 function stems(part) {
-  return [...new Set([part, ...(part.endsWith('化') && part.length > 2 ? [part.slice(0, -1)] : [])])];
+  return part.length > 2 && /[化型]$/u.test(part) ? [part, part.slice(0, -1)] : [part];
 }
 function groupHit(text, group) {
   const exact = firstOccurrence(text, group.text);
@@ -87,8 +87,6 @@ export function makePlan(question, hints = []) {
   const relevanceText = normalize(question)
     .replace(/(?:について|に関して)(?:詳しく|具体的に)?教えて(?:ください|下さい)[。．.!！?？]*$/u, '')
     .replace(/(を)すすめる(?=べき)/gu, '$1進める')
-    // Use the meeting-record term for the abbreviated tax category in searches.
-    .replace(/戦略技術型/gu, '戦略技術領域型')
     .replace(/を([\p{Script=Han}]{2,4})(?:する|す)?べき/gu,
     (whole, predicate) => {
       if (!/^(?:検討|議論|考慮|実施)$/.test(predicate)) requestedAction = predicate;
@@ -119,6 +117,15 @@ export function makePlan(question, hints = []) {
   add([anchors[0]]);
   return { question: normalize(question), groups, queries: plans.length > 5 ? [...plans.slice(0, 4), plans.at(-1)] : plans,
     ...(supplied.length ? { recall_groups: supplied.flatMap(concepts) } : {}) };
+}
+
+// Relax how a compound is spelled, while keeping every facet in the AND
+// query. The complete user question still determines semantic relevance.
+export function facetQuery(plan) {
+  const subjects = plan.groups.filter(group => group.role !== 'requested_change');
+  if (plan.recall_groups || subjects.length < 2 || subjects.length > 4) return '';
+  const terms = [...new Set(subjects.flatMap(group => group.parts.map(part => stems(part).at(-1))))];
+  return terms.length <= 8 && terms.length >= subjects.length ? terms.join(' ') : '';
 }
 export function isChair(speech) {
   if (/委員長|議長|会長|座長/.test(`${speech.speakerRole || ''} ${speech.speakerPosition || ''}`)) return true;
@@ -253,7 +260,7 @@ function recallPassage(value, plan) {
     if (!subjectMatches) continue;
     const score = matches.reduce((a, b) => a + b, 0) / (subjects.length || 1);
     if (!best || score > best.score || (score === best.score && p.text.length < best.text.length)) {
-      best = { ...p, subjectMatches, score };
+      best = { ...p, subjectMatches, score, matches };
     }
   }
   return best;
@@ -363,8 +370,9 @@ export function pairAnswers(meetings, plan, allowedQuestions = null) {
 }
 // Give the caller a wider set of actual question/answer turns. These are
 // evidence for a semantic reviewer, never automatically counted as matches.
-export function reviewCandidates(meetings, plan, limit = 12, scoreRecall = value => recallPassage(value, plan)) {
+export function reviewCandidates(meetings, plan, limit = 12, scoreRecall = value => recallPassage(value, plan), { prioritizeFocus = false } = {}) {
   const rows = new Map();
+  const facetCount = plan.groups.filter(group => group.role !== 'requested_change').length;
   for (const meeting of meetings) {
     const speeches = [...(meeting.speechRecord || [])].sort((a, b) => Number(a.speechOrder || 0) - Number(b.speechOrder || 0));
     for (let i = 0; i < speeches.length; i++) {
@@ -399,8 +407,12 @@ export function reviewCandidates(meetings, plan, limit = 12, scoreRecall = value
         // A multi-topic question must not give every unrelated later answer
         // the same high priority. This affects recall order, never acceptance.
         const qScore = relevant?.score || 0, aScore = answerMatch?.score || 0;
+        const matches = (relevant?.matches || answerMatch?.matches || []).slice(0, facetCount);
+        const spansFacets = matches.every((_, index) => Math.max(relevant?.matches[index] || 0, answerMatch?.matches[index] || 0) >= .66);
+        const retainsFocus = answerMatch?.matches.slice(1, facetCount).every(coverage => coverage >= .66);
         const retrievalScore = .75 * Math.max(qScore, aScore) + .25 * Math.min(qScore, aScore);
-        const row = { case_id: caseId, ministry, ...(!assigned ? { ministry_pending: true } : {}), question: questionContext, answer: answerContext, previous_context: previousContext, question_truncated: questionContext.length < questionText.length, answer_truncated: answerContext.length < answer.length, speaker: reply.speaker || '答弁者', position: reply.speakerPosition || '', date: meeting.date || '', meeting: meeting.nameOfMeeting || '', url: reply.speechURL, question_url: ask.speechURL || '', screening: 'unverified', retrieval_score: Math.round(retrievalScore * 1000) / 1000 };
+        const row = { case_id: caseId, ministry, ...(!assigned ? { ministry_pending: true } : {}), question: questionContext, answer: answerContext, previous_context: previousContext, question_truncated: questionContext.length < questionText.length, answer_truncated: answerContext.length < answer.length, speaker: reply.speaker || '答弁者', position: reply.speakerPosition || '', date: meeting.date || '', meeting: meeting.nameOfMeeting || '', url: reply.speechURL, question_url: ask.speechURL || '', screening: 'unverified', retrieval_score: Math.round(retrievalScore * 1000) / 1000,
+          ...(prioritizeFocus ? { focus_evidence: spansFacets && Boolean(retainsFocus) } : {}) };
         if (!rows.has(key) || row.retrieval_score > rows.get(key).retrieval_score) rows.set(key, row);
       }
     }
@@ -418,7 +430,8 @@ export function diversifyCandidates(rows, limit = 24) {
     if (!buckets.has(issue)) buckets.set(issue, []);
     buckets.get(issue).push(row);
   }
-  for (const bucket of buckets.values()) bucket.sort((a, b) => (b.retrieval_score || 0) - (a.retrieval_score || 0));
+  for (const bucket of buckets.values()) bucket.sort((a, b) => Number(Boolean(b.focus_evidence)) - Number(Boolean(a.focus_evidence)) ||
+    (b.retrieval_score || 0) - (a.retrieval_score || 0));
   const selected = [], used = new Set(), cases = new Set(), meetingCounts = new Map();
   const key = row => `${row.case_id}:${row.ministry}:${row.url}`;
   const take = distinctOnly => {
@@ -427,7 +440,8 @@ export function diversifyCandidates(rows, limit = 24) {
       for (const [issue, bucket] of buckets) {
         const row = bucket.find(r => !used.has(key(r)) && (!distinctOnly || !cases.has(`${r.case_id}:${r.ministry}`)));
         if (!row) continue;
-        const score = (row.retrieval_score || 0) + .15 / (1 + (meetingCounts.get(issue) || 0));
+        const relevance = row.retrieval_score || 0;
+        const score = relevance + (row.focus_evidence ? 1 : 0) + .15 / (1 + (meetingCounts.get(issue) || 0));
         if (score > priority) { best = row; bestIssue = issue; priority = score; }
       }
       if (!best) break;
