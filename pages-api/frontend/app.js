@@ -34,7 +34,7 @@ async function analyze(input){
  const phrases=policyPhrases(input);
  const lawTerm=phrases.length?lawSearchTerm(phrases[0]):'';
  const lawRequest=lawTerm?getJson(api+"jurisdiction?"+new URLSearchParams({term:lawTerm})).catch(()=>({matches:[],error:true})):Promise.resolve({matches:[]});
- const params={question:input,v:"20261221-92"};
+ const params={question:input,v:"20261221-93"};
  // Let the server's analysis cache report current wait and original timings.
  const cases=await getJson(api+"cases?"+new URLSearchParams(params),115000,{cache:'no-store'});
  // Supplementary laws must not delay the actual ministry result.
@@ -154,7 +154,7 @@ function bindDiagnosticCopy(text){
 // Independent full-text results. Never infer an assignment, repair AI citations,
 // or promote a model decision. Only show literal sentences from one record.
 function sourceMatches(input,rows){
- const query=String(input||'').normalize('NFKC').trim();
+ const query=String(input||'').normalize('NFKC').trim().replace(/戦略技術型/gu,'戦略技術領域型');
  const split=query.match(/^([\p{L}\p{N}・ー]{4,60}?)(?:を|は|について)(.+)$/u);
  if(!split)return [];
  const actions=[/やめ|止める|廃止|撤廃|打ち切|中止|廃する/u,/見直|再検討|禁止|規制|廃止|撤廃/u,/禁止|禁じ/u,/継続|存続|維持/u,/縮小|削減|縮減/u,/拡大|増額|増や|拡充/u];
@@ -199,7 +199,7 @@ function render(r){
  const evidence=shares.length?r.evidence||[]:[];
  const pending=r.review_candidates||[];
  const attribution=reviewed&&Array.isArray(r.attribution_pending)?r.attribution_pending.slice(0,24):[];
- const matches=reviewed&&!shares.length&&!attribution.length?sourceMatches(r.question,[...pending,...(r.rejected_evidence||[])]):[];
+ const matches=(reviewed||r.assessment_status==='failed')&&!shares.length&&!attribution.length?sourceMatches(r.question,[...pending,...(r.rejected_evidence||[])]):[];
  const related=reviewed&&!shares.length&&Array.isArray(r.decision_sources)?r.decision_sources.filter(x=>x&&!matches.some(m=>m.url===x.url)&&typeof x.sentence==='string'&&typeof x.topic==='string'&&x.sentence.includes(x.topic)&&/^https:\/\/kokkai\.ndl\.go\.jp\/txt\/[A-Za-z0-9]+\/\d+$/.test(x.url)).slice(0,3):[];
  let title='関連質疑での答弁割合',note='',count='';
  if(shares.length){
@@ -236,13 +236,13 @@ function render(r){
  }
  if(matches.length){
   title='原文検索の候補 '+matches.length+'件';
-  note='省庁別の割合を出せる答弁はありません。国会で誰がどう答えたかを原文で確認できます。';
+  note='国会で誰がどう答えたかを原文で確認できます。省庁別の割合は未表示です。';
  }
  const unresolved=Math.max(0,Number(r.uncertain_candidates||0)-Number(r.context_pending_candidates||0));
  const analyzedAt=Date.parse(r.analyzed_at||'');
  const saved=reviewed&&cachedResult(r)?'<p class="caveat">保存済みの結果を表示しています'+(Number.isFinite(analyzedAt)?'（'+escape(new Intl.DateTimeFormat('ja-JP',{timeZone:'Asia/Tokyo',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}).format(new Date(analyzedAt)))+' 検索）':'')+(r.assessment_partial||r.partial||unresolved?'。保留のある結果は短時間だけ再利用します。</p>':'。同じ質問の結果は最大24時間再利用します。</p>'):'';
- const engineMismatch=typeof r.routing_version==='string'&&/^\d{8}-\d{1,3}$/.test(r.routing_version)&&r.routing_version!=='20261221-92';
- const engineNotice=engineMismatch?'<p class="error" role="status">判定APIが旧版（'+escape(r.routing_version)+'）で、画面の最新版（20261221-92）と一致していません。新しい監査機能が有効でない可能性があります。Cloudflare側の配備を確認してください。</p>':'';
+ const engineMismatch=typeof r.routing_version==='string'&&/^\d{8}-\d{1,3}$/.test(r.routing_version)&&r.routing_version!=='20261221-93';
+ const engineNotice=engineMismatch?'<p class="error" role="status">判定APIが旧版（'+escape(r.routing_version)+'）で、画面の最新版（20261221-93）と一致していません。新しい監査機能が有効でない可能性があります。Cloudflare側の配備を確認してください。</p>':'';
  const limitedNotice=Array.isArray(r.review_diagnostics)&&r.review_diagnostics.some(row=>row?.error==='model_output_limit')?'<p class="error">AIの出力上限に達した組があります。未完了の候補は下の原文から確認できます。</p>':'';
  const incompleteNotice=r.assessment_partial?'<p class="error" role="status">一部のAI判定が未完了です。関連する答弁の取りこぼしがあり、未完了分は集計から除外しています。</p>':shares.length&&unresolved?'<p class="caveat" role="status">判定を保留した候補が '+unresolved+'件あります。以下の割合には含めていません。</p>':'';
  const shareHtml=shares.length?'<div class="shares">'+shares.map((s,i)=>'<div class="share"><div class="shareline"><strong><em>'+String(i+1).padStart(2,'0')+'</em>'+escape(s.ministry)+'</strong><b>'+s.percent+'%</b></div><div class="track"><div style="width:'+s.percent+'%"></div></div><small>根拠 '+s.count+'件</small></div>').join('')+'</div>':'';
