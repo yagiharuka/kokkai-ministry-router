@@ -1,5 +1,5 @@
 // Shared, policy-independent retrieval and turn alignment. No policy -> ministry rules.
-export const routingVersion = '20261221-93';
+export const routingVersion = '20261222-94';
 const words = new Intl.Segmenter('ja', { granularity: 'word' });
 const filler = new Set(['について','における','による','に関する','として','ため','政府','どのよう','どう','こと','もの','これ','それ','何','どこ','また','さらに','及び','並びに','より','から','ある','する','いる','れる','政策','対応','質問','現在','今後','我が国','日本','促進','推進','進める','検討','べき','では','ない','すべ','強化','必要','見直し','拡大','拡充','支援','改善','整備','充実','進め','いかが','でしょう','ます','ください','お願い','伺い','お伺い','お尋ね','対策','活躍']);
 export const normalize = value => String(value || '').normalize('NFKC').replace(/\s+/g, ' ').trim();
@@ -94,7 +94,14 @@ export function makePlan(question, hints = []) {
       if (!/^(?:検討|議論|考慮|実施)$/.test(predicate)) requestedAction = predicate;
       return 'を進めるべき';
     });
-  const groups = concepts(relevanceText);
+  // A connective such as 促進 can be part of an official name. Keep this
+  // documented short form and official name together as one search concept.
+  const wageTaxName = '賃上げ促進税制', wageTaxAlias = '賃上げ税制';
+  const namedGroups = relevanceText.split(/(賃上げ(?:促進)?税制)/u).flatMap(text =>
+    text === wageTaxName || text === wageTaxAlias
+      ? [{ text: wageTaxName, parts: [wageTaxAlias] }]
+      : concepts(text));
+  const groups = [...new Map(namedGroups.map(group => [group.text, group])).values()].slice(0, 12);
   if (requestedAction && !groups.some(g => g.text === requestedAction)) groups.push({ text: requestedAction, parts: [requestedAction], role: 'requested_change' });
   // Hints change recall only. Full question concepts remain the relevance gate.
   const supplied = hints.map(normalize).filter(t => t.length >= 2 && t.length <= 80);
@@ -107,6 +114,9 @@ export function makePlan(question, hints = []) {
   // Start with two concrete concepts. Reserve a concise subject search next,
   // rather than spending both requests on nearly identical long AND strings.
   add(subjects.slice(0, 2).map(g => g.text));
+  if (subjects.some(g => g.text === wageTaxName)) {
+    add(subjects.slice(0, 2).map(g => g.text === wageTaxName ? wageTaxAlias : g.text));
+  }
   // When the second subject is a compound policy target, retain that phrase
   // in the bounded fallback instead of widening to only the first actor.
   // Single nouns, Katakana names and supplied-hint precedence stay unchanged.

@@ -52,6 +52,28 @@ const taxCandidates = reviewCandidates([strategyDebate], taxPlan, 24);
 assert.equal(taxCandidates.length, 1);
 assert.equal(taxCandidates[0].url, 'https://kokkai.ndl.go.jp/txt/122114080X01020260611/13');
 
+const wageQuestion = '賃上げ税制のEBPMを進めるべき';
+const wagePlan = makePlan(wageQuestion);
+assert.equal(wagePlan.question, wageQuestion);
+assert.deepEqual(wagePlan.queries.slice(0, 2), ['賃上げ促進税制 EBPM', '賃上げ税制 EBPM']);
+assert.deepEqual(makePlan(wageQuestion.replace('賃上げ税制', '賃上げ促進税制')).groups, wagePlan.groups);
+assert.ok(scorePassage('賃上げ税制をＥＢＰＭで検証します。', wagePlan).supported);
+assert.ok(!scorePassage('研究開発税制をＥＢＰＭで検証します。', wagePlan).supported);
+const wageDebate = meeting({
+  id: '121314370X00520240322', date: '2024-03-22', meeting: '財政金融委員会',
+  url: 'https://kokkai.ndl.go.jp/txt/121314370X00520240322/111', speaker: '青木孝徳', position: '財務省主税局長',
+  question: 'まず、賃上げ促進税制についてです。これまで実施してきた賃上げ促進税制について総務省、財務省でそれぞれ評価、検証しておられるというふうに思いますが、その結果について端的にお示しいただきたいと思います。',
+  answer: '今回の賃上げ促進税制の見直しに当たりましては、法人税のＥＢＰＭに関する勉強会を開催いたしまして、有識者の方々から助言をいただきまして、現行の税制の政策効果について、令和四年度の申告実績に基づきまして統計的、計量的な分析を行っております。',
+});
+const wageResult = await retrieveFastAssignments(wagePlan, async (resource, params) => {
+  assert.match(params.any, /EBPM$/u);
+  if (resource === 'meeting') return { meetingRecord: [wageDebate] };
+  return { speechRecord: params.any.startsWith('賃上げ促進税制') ? wageDebate.speechRecord.slice(-1) : [] };
+});
+assert.equal(wageResult.review_candidates[0].url, 'https://kokkai.ndl.go.jp/txt/121314370X00520240322/111');
+assert.equal(wageResult.review_candidates[0].ministry, '財務省');
+assert.equal(wageResult.review_candidates[0].screening, 'unverified');
+
 const real = reviewCandidates(excerpts.map(meeting), plan, 96);
 assert.equal(real.length, 2, 'Both independently sourced debates must reach review');
 for (const item of excerpts) {
