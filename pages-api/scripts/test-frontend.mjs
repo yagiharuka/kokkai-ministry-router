@@ -126,7 +126,7 @@ assert.equal(getNode('submit').disabled,false);
 assert.ok(getNode('results').innerHTML.includes('100%'));
 await submit('半導体産業の国内生産を支援すべきではないか');
 assert.equal(caseRequests.length,2);
-assert.ok(caseRequests.every(url=>url.searchParams.get('v')==='20261221-92'));
+assert.ok(caseRequests.every(url=>url.searchParams.get('v')==='20261221-93'));
 assert.equal(caseRequests[1].searchParams.get('question'),'半導体産業の国内生産を支援すべきではないか');
 const latestHtml=getNode('results').innerHTML;
 assert.ok(latestHtml.includes('合計 37.8秒'));
@@ -183,7 +183,7 @@ const diagnostics=[
  {expected:12,completed:12,input_chars:18123,output_token_limit:2560,model_ms:17900,cache_read_ms:8,total_ms:17930,cache_hit:false,model_called:true,usage:{input_tokens:12345,output_tokens:600}},
  {expected:12,completed:12,input_chars:17901,output_token_limit:2560,model_ms:14500,cache_read_ms:5,total_ms:14520,cache_hit:false,model_called:true},
 ];
-const diagnosticBase={...timedBase,routing_version:'20261221-92',analyzed_at:'2026-10-11T13:30:00.000Z',review_diagnostics:diagnostics};
+const diagnosticBase={...timedBase,routing_version:'20261221-93',analyzed_at:'2026-10-11T13:30:00.000Z',review_diagnostics:diagnostics};
 const textFor=result=>{context.result=result;return vm.runInContext('diagnosticText(result,diagnosticRows(result.review_diagnostics))',context)};
 assert.ok(textFor({...diagnosticBase,review_diagnostics:[...diagnostics,diagnostics[0]]}).includes('バッチ 3'));
 const sevenBatchText=textFor({...diagnosticBase,review_diagnostics:Array(8).fill(diagnostics[0])});
@@ -199,7 +199,7 @@ assert.ok(text.includes('出力トークン：600'));
 assert.ok(text.includes('入力トークン：未提供'));
 assert.ok(text.includes('AI待ち時間：17900ms'));
 assert.ok(text.includes('候補判定は並列'));
-assert.ok(text.includes('公開版：20261221-92'));
+assert.ok(text.includes('公開版：20261221-93'));
 assert.ok(text.includes('元の分析日時：2026-10-11T13:30:00.000Z'));
 assert.ok(html.includes('100%')&&html.includes(item.answer),'Diagnostics must not replace the existing judgment or evidence');
 assert.equal(render(diagnosticBase),html,'Repeated render must not duplicate the disclosure');
@@ -347,14 +347,14 @@ assert.ok(!pendingNotice.includes('最大24時間'));
 assert.ok(!render({...timedBase,uncertain_candidates:1,context_pending_candidates:1}).includes('保留した候補が'));
 const oldApi=render({...timedBase,routing_version:'20261015-73'});
 assert.ok(oldApi.includes('判定APIが旧版'),'Detect independent API deployment mismatch');
-assert.ok(!render({...timedBase,routing_version:'20261221-92'}).includes('判定APIが旧版'));
+assert.ok(!render({...timedBase,routing_version:'20261221-93'}).includes('判定APIが旧版'));
 assert.ok(!render({...timedBase,routing_version:'<invalid>'}).includes('判定APIが旧版'));
 
 const source=await readFile(new URL('../frontend/app.js',import.meta.url),'utf8');
 assert.equal(await readFile(new URL('../../dist/app.js',import.meta.url),'utf8'),source,'Published and source frontend files must match');
 const page=await readFile(new URL('../../dist/index.html',import.meta.url),'utf8');
-assert.ok(page.includes('app.js?v=20261221-92'),'Frontend assets advertise the new receiver-contract version');
-assert.ok(source.includes('question:input,v:"20261221-92"'),'New analysis requests use the receiver-contract version');
+assert.ok(page.includes('app.js?v=20261221-93'),'Frontend assets advertise the new receiver-contract version');
+assert.ok(source.includes('question:input,v:"20261221-93"'),'New analysis requests use the receiver-contract version');
 console.log('Frontend states, timings, safe numeric diagnostics, cache labels, absent usage, clipboard success/fallback/repeated taps, stale-copy isolation, escaping, unchanged source requests and nonblocking law lookup passed. No network or model calls.');
 
 
@@ -373,5 +373,16 @@ for(const patch of [{answer:'別の制度は見直しの対象です。'},{quest
 }
 assert.ok(!render({...lookup,...base,review_candidates:[sourceRow]}).includes('原文検索の候補'));
 assert.ok(!render({...lookup,attribution_pending:[sourceRow],review_candidates:[sourceRow]}).includes('原文検索の候補'));
-assert.ok(!render({...lookup,assessment_status:'failed',review_candidates:[sourceRow]}).includes('原文検索の候補'));
+const taxQuestion='研究開発税制の戦略技術型をすすめるべきではないか';
+const taxSource={...sourceRow,url:'https://kokkai.ndl.go.jp/txt/122204080X00620261113/164',
+ question:'研究開発税制の戦略技術領域型がスタートアップにどのような効果を及ぼすのか伺います。',
+ answer:'研究開発税制の戦略技術領域型において、三年間の繰越税額控除制度を創設いたしました。',
+ position:'経済産業省イノベーション・環境局長'};
+for(const assessment_status of ['failed','reviewed']){
+ const output=render({...lookup,question:taxQuestion,assessment_status,assessment_partial:true,review_candidates:[taxSource]});
+ assert.ok(output.includes('原文検索の候補 1件'));
+ assert.ok(output.includes(taxSource.url));
+ assert.ok(output.includes('AIの採用件数や割合には含めていません'));
+ assert.ok(!output.includes('class="shares"'));
+}
 console.log('Verbatim question/answer matches remain separate from voting and exclude single-sided matches.');
