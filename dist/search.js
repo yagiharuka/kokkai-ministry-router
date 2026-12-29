@@ -1,0 +1,351 @@
+(()=>{
+'use strict';
+const words = new Intl.Segmenter('ja', { granularity: 'word' });
+const filler = new Set(['について','における','による','に関する','として','ため','政府','どのよう','どう','こと','もの','これ','それ','何','どこ','また','さらに','及び','並びに','より','から','ある','する','いる','れる','政策','対応','質問','現在','今後','我が国','日本','促進','推進','進める','検討','べき','では','ない','すべ','強化','必要','見直し','拡大','拡充','支援','改善','整備','充実','進め','いかが','でしょう','ます','ください','お願い','伺い','お伺い','お尋ね','対策','活躍']);
+const normalize = value => String(value || '').normalize('NFKC').replace(/\s+/g, ' ').trim();
+// Grammar and generic scope words are not literal parts of a policy name.
+// The complete question is still passed unchanged to the semantic reviewer.
+for (const word of ['分野','領域','業界','あり方','在り方','どの','よう','どんな','いかなる','なぜ','行って','行う','行い','いるか','いく','図る','図って','伺う','お聞き','考えて','考える','取り組む','取り組んで','されて','されています','でしょうか','なって','なります']) filler.add(word);
+const distinctive = word => word.length >= 2 && !filler.has(word) && !/^\d+$/.test(word);
+function concepts(value) {
+  const groups = []; let run = [], prefix = '';
+  const flush = () => { if (run.length) { const text = run.join(''); groups.push({ text, parts: /^[\p{Script=Katakana}ー]+$/u.test(text) ? [text] : [...new Set(run.filter(distinctive))] }); } run = []; prefix = ''; };
+  for (const part of words.segment(normalize(value))) {
+    const word = part.segment.trim();
+    if ((word === 'ー' || /^\p{Script=Katakana}$/u.test(word)) && run.length) { run[run.length - 1] += word; continue; }
+    if (part.isWordLike && /^\p{Script=Han}$/u.test(word)) {
+      if (word === '界') { flush(); continue; }
+      if (run.length) run[run.length - 1] += word; else prefix = word;
+      continue;
+    }
+    if (!part.isWordLike || !distinctive(word)) { flush(); continue; }
+    run.push(prefix + word); prefix = '';
+  }
+  flush();
+  return [...new Map(groups.filter(g => g.parts.length && g.text.length <= 80).map(g => [g.text, g])).values()].slice(0, 12);
+}
+function makePlan(question) {
+  // Keep the requested change as a separate constraint, rather than treating
+  // background discussion of the same topic as an answer to the proposal.
+  let requestedAction = '';
+  // Strip only a terminal request to explain the preceding topic. Segmenting
+  // this wrapper can produce 教え / くだ / さい as false policy concepts.
+  // Keep substantive 教える/説明 obligations and the complete model question.
+  const relevanceText = normalize(question)
+    .replace(/(?:について|に関して)(?:詳しく|具体的に)?教えて(?:ください|下さい)[。．.!！?？]*$/u, '')
+    .replace(/を([\p{Script=Han}]{2,4})(?:する|す)?べき/gu,
+    (whole, predicate) => {
+      if (!/^(?:検討|議論|考慮|実施)$/.test(predicate)) requestedAction = predicate;
+      return 'を進めるべき';
+    });
+  const groups = concepts(relevanceText);
+  if (requestedAction && !groups.some(g => g.text === requestedAction)) groups.push({ text: requestedAction, parts: [requestedAction], role: 'requested_change' });
+  return {groups};
+}
+function isChair(speech) {
+  if (/委員長|議長|会長|座長/.test(`${speech.speakerRole || ''} ${speech.speakerPosition || ''}`)) return true;
+  // NDL sometimes leaves the role fields empty for chairs. Read only the
+  // speaker header; a lawmaker mentioning the chair in their question is not a chair.
+  return /^[○〇][^\s。]{0,60}?(?:委員長|議長|会長|座長)(?:代理)?(?:\([^)]{0,50}\))?(?:\s|$)/u.test(normalize(speech.speech));
+}
+function isQuestioner(speech) {
+  return Boolean(speech.speakerGroup) && !isChair(speech) &&
+    !/大臣|副大臣|政務官|政府参考人|長官|局長|審議官|統括官/.test(`${speech.speakerRole || ''} ${speech.speakerPosition || ''}`);
+}
+const titleRules = [
+  [/経済産業|通商産業|資源エネルギー庁|中小企業庁|特許庁/, '経済産業省'],
+  [/厚生労働|厚生省|労働省/, '厚生労働省'],
+  [/文部科学|文部省|科学技術庁|スポーツ庁|文化庁/, '文部科学省'],
+  [/総務省|総務大臣|自治省|郵政省|消防庁/, '総務省'],
+  [/財務省|財務大臣|大蔵省|国税庁/, '財務省'],
+  [/金融庁|金融担当|特命担当大臣[（(]金融[）)]/, '金融庁'],
+  [/外務省|外務大臣/, '外務省'], [/法務省|法務大臣|出入国在留管理庁/, '法務省'],
+  [/農林水産|農林省|水産庁|林野庁/, '農林水産省'],
+  [/国土交通|運輸省|建設省|観光庁|気象庁|海上保安庁/, '国土交通省'],
+  [/環境省|環境庁|環境大臣/, '環境省'], [/防衛省|防衛庁|自衛隊/, '防衛省'],
+  [/デジタル庁|デジタル大臣/, 'デジタル庁'], [/こども家庭庁|こども政策担当|少子化対策担当/, 'こども家庭庁'],
+  [/個人情報保護委員会/, '個人情報保護委員会'],
+  [/内閣府|内閣官房|内閣総理大臣|官房長官|国家公安委員会|警察庁|消費者庁|公正取引委員会/, '内閣府・内閣官房等'],
+];
+function titleMinistries(title) {
+  const normalized = normalize(title);
+  return titleRules.map(([pattern, name]) => ({ name, at: normalized.search(pattern) }))
+    .filter(r => r.at >= 0).sort((a, b) => a.at - b.at).map(r => r.name);
+}
+const $=id=>document.getElementById(id);
+const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const tidy=q=>normalize(q).replace(/[。?？\s]+$/g,'');
+let book;
+const url=k=>'https://kokkai.ndl.go.jp/simple/txt/'+k;
+const fold=x=>normalize(x).toLowerCase();
+const synonyms=[
+ ['廃止','やめる','やめ','撤廃','なくす','取りやめ'],['縮小','削減','減らす','絞る'],['規制','制限','禁止'],['拡充','強化','増やす'],['無償化','無料化','無料','無料にし'],['販売','売る','売り'],['支援','補助','助成'],['見直し','見直す'],['義務化','義務付け'],['充電','充電設備','充電器','充電施設','充電インフラ'],['電気自動車','EV'],['マンション','集合住宅'],['起業','創業'],['子ども','子供','こども'],['減税','税制'],['給食費','学校給食費'],['保育所','保育園']
+];
+const skipWord=/^(?:政府|国会|方針|現在|現状|今後|最近|いつ|予定|問題|課題|質問|答弁|対応|必要性?|取り組み|取組|取り組む|日本|国民|自分|対策|具体的?|説明|状況|政策|なぜ|何故|どんな|どのよう|何か|ください|教え.*|.*[まい]すか|.*です|考え.*|.*どうか|.*べき.*|置く際|賛成|反対|推進|促進|実施|目的|効果|検証|賛否)$/u;
+function planSearch(q){
+ const groups=makePlan(q).groups;
+ const usable=t=>t.length<=36&&!skipWord.test(t)&&/[\p{Script=Han}\p{Script=Katakana}A-Za-z0-9]/u.test(t);
+ const raw=groups.map(g=>g.text).filter(usable);
+ const actions=synonyms.slice(0,9).filter(g=>g.some(t=>q.includes(t)));
+ let focus=raw.filter(t=>!actions.some(g=>g.includes(t))&&!/^(?:する|やめ|やっ|始め|やる|進め|行う|求め|見る|聞き|知り|教え|増や|減ら|よる|置く|変え|思い|受け|取る|きく|限っ|なぜ|どう)/u.test(t));
+ if(!focus.length)focus=raw;
+ if(!focus.length)focus=[...words.segment(q)].filter(w=>w.isWordLike&&usable(w.segment)).map(w=>w.segment);
+ if(!focus.length)focus=[q.slice(0,36)];
+ const simplify=t=>t.replace(/(?:すべき|する|した|して|させる|について|すれば|したい|したら|できる|ください|できます|なのか|いかが|どうなる|でしょうか)$/u,'').replace(/(充電)(?:器|設備|施設|インフラ)$/u,'$1').replace(/^(EV|ＥＶ)充電$/i,'充電');
+ const main=[...new Set(focus.map(simplify).filter(Boolean))];
+ if(!main.length)main.push(focus[0]);
+ const parts=t=>groups.find(g=>g.text===t)?.parts.filter(v=>v.length>1&&usable(v))||[];
+ const breakUp=t=>parts(t).length>=2?parts(t).slice(0,3).join(' '):t;
+ const primary=main[0],sub=main[1],act=actions[0]?.[0];
+ const routes=[];
+ const add=(...a)=>{let v=[...new Set(a.filter(Boolean))].join(' ').trim();if(v&&!routes.includes(v))routes.push(v)};
+ if(sub){
+   add(primary,sub,main[2]);
+   if(main[2]&&!/[いしるた]..?$/.test(main[2]))add(primary,main[2]);
+   add(primary,sub);
+   if(parts(sub).length>=2)add(primary,parts(sub)[0]);
+   
+ }else if(act)add(primary,act);
+ for(const g of synonyms.slice(9)){
+   const from=g.find(t=>primary.includes(t));
+   if(from&&primary.includes(g.find(t=>t!==from)))continue;
+   if(from&&(!act||sub))add(primary.replace(from,g.find(t=>t!==from)),sub);
+ }
+ if(sub&&parts(primary).length>=2)add(breakUp(primary),sub);
+ add(primary);
+ if(act&&!sub)for(const g of synonyms.slice(9)){const from=g.find(t=>primary.includes(t));if(from)add(primary.replace(from,g.find(t=>t!==from)),act)}
+ add(breakUp(primary));
+ const terms=[...new Set([...main,...routes.flatMap(t=>t.split(' ')),...actions.flat(),...groups.flatMap(g=>g.parts).filter(t=>usable(t)&&t.length>1)])];
+ return {routes:routes.slice(0,6),terms};
+}
+function together(x,y,terms){
+ if(terms.length===1)return true;
+ const local=t=>{
+   let at=-1;
+   while((at=t.indexOf(terms[0],at+1))>=0){
+    const near=t.slice(Math.max(0,at-330),at+330);
+    if(terms.every(w=>near.includes(w)))return true;
+   }
+   return false;
+ };
+ return local(x)||local(y)||local(x.slice(-300)+' '+y.slice(0,300));
+}
+function orderedTerms(text,terms){
+ if(terms.length<2)return false;
+ return text.split(/[。！？!?\r\n]/u).some(line=>{
+  let cursor=0;
+  for(const t of terms){
+   const pos=line.indexOf(t,cursor);
+   if(pos<0)return false;
+   cursor=pos+t.length;
+  }
+  return true;
+ });
+}
+function extract(data,route,terms){
+ const required=fold(route).split(' '),out=[],idx=new Map();
+ for(const m of data.meetingRecord||[]){
+  if(!/^[0-9a-z]{21}$/i.test(m.issueID)||!Array.isArray(m.speechRecord))continue;
+  let ask=null,last=-1,sequence=0;
+  for(const s of m.speechRecord.slice().sort((a,b)=>a.speechOrder-b.speechOrder)){
+   let ord=Number(s.speechOrder);
+   if(!Number.isSafeInteger(ord)||ord<=0||!s.speaker||!s.speech){ask=null;continue}
+   if(last+1!==ord)ask=null;
+   last=ord;
+   if(isChair(s))continue;
+   const title=s.speakerPosition||'';
+   const gov=/大臣|政務官|政務次官|政府参考人|政府委員|長官|局長|審議官|統括官|内閣官房|公正取引委員会|国家公安委員会/.test(title)||titleMinistries(title).length>0||/^○(?:政府参考人|政府委員|国務大臣|内閣総理大臣|副大臣|大臣政務官)/.test(s.speech);
+   const key=m.issueID+'/'+ord;
+   const row=[m.nameOfHouse,m.nameOfMeeting,s.speaker,title,s.speakerRole,s.speakerGroup,s.speech];
+   if(!gov){
+    ask=isQuestioner(s)&&!s.speakerRole?{key,row,text:fold(s.speech)}:null;
+    sequence=0;continue
+   }
+   if(!ask||s.speaker===ask.row[2]||s.speech.length<8)continue;
+   const x=ask.text,y=fold(s.speech),a=required.filter(t=>x.includes(t)),b=required.filter(t=>y.includes(t));sequence++;
+   if(!required.every(t=>x.includes(t)||y.includes(t)))continue;
+   if(sequence>1&&!b.length)continue;
+   if(!together(x,y,required))continue;
+   if(m.nameOfMeeting==='本会議'&&x.length>1600&&!b.length&&y.length>1200)continue;
+   let score=4+(a.length===required.length?4:0)+(b.length===required.length?5:0);
+   if(a.length&&b.length)score+=4;
+   if(orderedTerms(y,required))score+=19;
+   if(orderedTerms(x,required))score+=16;
+   if(a.some(t=>x.slice(-300).includes(t)))score+=2;
+   if(!a.length&&x.length>2000)score-=2;
+   if(/[かで]。|伺|お尋ね|質問|お答え|いかが|願い/.test(x.slice(-220)))score+=2;
+   for(const t of new Set(terms.map(fold))){
+    if(!t||t.length<2)continue;
+    score+=Math.min(t.length,6)*((x.includes(t)?.6:0)+(y.includes(t)?.65:0));
+   }
+   idx.set(ask.key,ask.row);idx.set(key,row);
+   out.push({score,q:ask.key,a:key,date:m.date});
+  }
+ }
+ return {out,idx};
+}
+function ranked(chunks){
+ const uniq=new Map(),book=Object.create(null);
+ for(const {out,idx} of chunks)for(const r of out){
+  if(!uniq.has(r.a)||r.score>uniq.get(r.a).score)uniq.set(r.a,r);
+  book[r.q]=idx.get(r.q);book[r.a]=idx.get(r.a);
+ }
+ const pairs=[],seen=new Map();
+ for(const r of [...uniq.values()].sort((a,b)=>b.score-a.score||b.date.localeCompare(a.date)||a.a.localeCompare(b.a))){
+  if((seen.get(r.q)||0)>=3)continue;
+  seen.set(r.q,(seen.get(r.q)||0)+1);pairs.push([r.q,r.a]);
+  if(pairs.length===24)break;
+ }
+ return {book:Object.fromEntries(pairs.flat().map(k=>[k,book[k]])),pairs};
+}
+
+function highlightTerms(row){return [...new Set(row.terms.flatMap(t=>t.split(' ')).filter(t=>t.length>1&&t.length<=26&&!/^\d{9}[A-Z]/.test(t)))].sort((a,b)=>b.length-a.length)}
+function highlight(text,terms){
+ const re=terms.map(s=>s.replace(/[^a-zA-Z0-9\p{L}\p{N}ー]/gu,'\\$&')).join('|');
+ if(!re)return esc(text);
+ return text.split(new RegExp('('+re+')','g')).map((v,i)=>i%2?'<mark>'+esc(v)+'</mark>':esc(v)).join('')
+}
+function turn(k,ans,terms,route){
+ const s=book[k],text=s[6].trim();
+ let part=text;
+ if(text.length>295){
+  const hits=terms.map(w=>ans?text.indexOf(w):text.lastIndexOf(w)).filter(i=>i>=0);
+  const required=fold(route).split(' ');
+  let hit=hits[0]??(ans?0:text.length);
+  for(const match of text.matchAll(/[^。！？!?\r\n]+/gu)){
+   const line=match[0];
+   if(orderedTerms(fold(line),required)){
+    const at=line.toLowerCase().indexOf(required[0]);
+    hit=match.index+Math.max(0,at);break;
+   }
+  }
+  const n=Math.max(0,Math.min(text.length-270,hit-75));
+  part=(n?'…':'')+text.slice(n,n+270)+(n+270<text.length?'…':'');
+ }
+ return '<div class="turn '+(ans?'answer':'')+'"><div class="who"><b>'+(ans?'答弁':'質問')+' '+k.split('/')[1]+'</b>'+esc(s[2])+'<a target="_blank" rel="noopener noreferrer" href="'+url(k)+'">原文を開く</a></div><div class="utter">'+highlight(part,terms)+(text===part?'':'<button class="more" type="button" data-more="'+k+'">発言を全文表示</button>')+'</div></div>'
+}
+function render(r){
+ const count=r.pairs.length;
+ $('content').innerHTML='<div class="tools"><h2>質疑の候補　'+count+'組</h2></div><div class="sub">'+esc(r.q)+'</div><div class="row"><details><summary>関連語と強調表示</summary>'+esc(r.terms.join(' ／ '))+'</details></div><div id="list"></div>';
+ const terms=highlightTerms(r);
+ let visible=0;
+ $('list').innerHTML=r.pairs.map(([q,a])=>{
+   const s=book[a],d=a.split('/')[0].slice(-8);
+   const open=visible++===0;
+   return '<article><details '+(open?'open':'')+'><summary><div class="meta"><span>'+d.slice(0,4)+'年'+Number(d.slice(4,6))+'月'+Number(d.slice(-2))+'日</span><span>'+esc(s[0])+' '+esc(s[1])+'</span></div><div class="people"><strong>'+esc(book[q][2])+' の質問</strong><span>／</span><strong>'+esc(s[2])+' の答弁</strong><small>'+esc(s[3])+'</small></div></summary>'+turn(q,false,terms,r.route)+turn(a,true,terms,r.route)+'</details></article>'
+  }).join('')||'<div class="empty">今回確認した範囲では質疑の組を特定できませんでした。検索語を短くするか、会議の続きがあれば次の結果をお試しください。</div>';
+  for(const b of $('list').querySelectorAll('[data-more]')){
+   const elem=b.parentNode,snippet=elem.innerHTML.slice(0,elem.innerHTML.lastIndexOf('<button'));
+   b.onclick=()=>{const expanded=b.textContent==='発言を全文表示';elem.innerHTML=expanded?highlight(book[b.dataset.more][6].trim(),terms):snippet;b.textContent=expanded?'抜粋に戻す':'発言を全文表示';elem.append(b);if(!expanded)elem.scrollIntoView({block:'nearest'})};
+  }
+ }
+let nextTime=0,active=null,session=null;
+const tell=msg=>{$('live-status').hidden=!msg;$('live-status').textContent=msg};
+const nfmt=n=>Number(n).toLocaleString('ja-JP');
+function updatePreview(){
+ let q=tidy($('question').value);
+ $('preview').textContent=q?'検索語　'+planSearch(q).routes[0]:'';
+}
+$('question').oninput=updatePreview;
+$('question').onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing&&(e.metaKey||e.ctrlKey)){e.preventDefault();
+ if(!$('analysis-panel').hidden){if(!$('submit').disabled)$('form').requestSubmit($('submit'))}
+ else if(!active)$('search').requestSubmit()}};
+function makeUrl(route,start){
+ return 'https://kokkai.ndl.go.jp/api/meeting?any='+encodeURIComponent(route)+'&recordPacking=json&maximumRecords=8&startRecord='+start;
+}
+async function getBatch(route,start,op){
+ const delay=nextTime-Date.now();
+ if(delay>0){tell('次の問い合わせまで数秒お待ちください。');await new Promise(resolve=>setTimeout(resolve,delay))}
+ if(op.stopped)throw Error('中止しました。');
+ tell('「'+route+'」で国会図書館の会議録を検索しています…');
+ const ctl=op.ctl=new AbortController();
+ const timer=setTimeout(()=>ctl.abort(),40000);
+ try{
+  const res=await fetch(makeUrl(route,start),{signal:ctl.signal,credentials:'omit',referrerPolicy:'no-referrer',cache:'no-store'});
+  if(!res.ok)throw Error('国会図書館から応答エラーが返りました（'+res.status+'）。しばらくして再検索してください。');
+  const data=await res.json();
+  if(!data||data.error||data.errors||data.numberOfRecords==null||!Number.isFinite(+data.numberOfRecords)||(+data.numberOfRecords>0&&!Array.isArray(data.meetingRecord)))throw Error('検索結果を取得できませんでした。条件を変えるか、時間をおいてお試しください。');
+  return data;
+ }finally{clearTimeout(timer);op.ctl=null;nextTime=Date.now()+3100}
+}
+function repaint(){
+ let r=session.current;book=r.book;
+ render(r);
+ $('stats').textContent=r.info;
+ $('actions').replaceChildren();
+ function add(label,fun){
+  const b=document.createElement('button');b.textContent=label;b.type='button';b.className='choice';b.onclick=fun;$('actions').append(b);
+ }
+ if(session.back.length)add('前の結果',()=>{if(active)return;session.current=session.back.pop();tell('');repaint()});
+ if(r.next)add('次の会議を調べる',()=>run(session,r.route,r.next));
+ for(const route of session.routes)if(route!==r.route)add('「'+route+'」で探す',()=>run(session,route,1));
+ $('revise').hidden=false;$('exact').value=r.route;
+ $('live-results').hidden=false;
+}
+async function run(state,route,start,automatic=false){
+ if(active)return;
+ const op=active={stopped:false};
+ $('go').disabled=true;$('cancel').hidden=false;$('live-results').inert=true;
+ $('retry').hidden=true;
+ let history='';
+ try{
+  for(let attempt=0;attempt<2;attempt++){
+   const data=await getBatch(route,start,op);
+   if(op.stopped)throw Error('中止しました。');
+   const n=(data.meetingRecord||[]).length,total=+data.numberOfRecords;
+   const terms=[...new Set([...route.split(' '),...state.terms])];
+   const page=ranked([extract(data,route,terms)]);
+   const info='「'+route+'」に該当する会議　'+nfmt(total)+'件'+(n?'　｜　'+nfmt(start)+'〜'+nfmt(start+n-1)+'件目を確認':'');
+   if(!page.pairs.length&&automatic&&!attempt&&state.routes[1]){
+    history=info+'　質疑候補なし。\n';route=state.routes[1];start=1;
+    $('stats').textContent=history;$('live-results').hidden=false;
+    continue;
+   }
+   if(state.current){state.back.push(state.current);if(state.back.length>6)state.back.shift()}
+   const next=Number(data.nextRecordPosition)||start+n;
+   state.current={...page,q:state.q,route,terms,next:n&&next>start&&next<=total?next:0,info:history+info};
+   session=state;tell('');repaint();return;
+  }
+ }catch(e){
+  tell(op.stopped?'検索を中止しました。':e.name==='AbortError'?'応答に時間がかかっています。少し待って再検索してください。':e instanceof TypeError||e instanceof SyntaxError?'国会図書館に接続できませんでした。通信環境を確認して再検索してください。':e.message);
+  $('retry').hidden=op.stopped;$('retry').onclick=()=>run(state,route,start);
+ }finally{
+  $('go').disabled=false;$('cancel').hidden=true;$('live-results').inert=false;active=null;
+ }
+}
+$('cancel').onclick=()=>{if(active){active.stopped=true;active.ctl?.abort()}};
+$('search').onsubmit=e=>{
+ e.preventDefault();if(active||$('live-panel').hidden)return;
+ const q=tidy($('question').value);
+ if(!q||!/[0-9\p{L}]/u.test(q)){tell('検索したい質問や語句を入力してください。');return}
+ const {terms,routes}=planSearch(q);
+ session=null;book={};$('live-results').hidden=true;$('stats').textContent='';$('actions').replaceChildren();$('content').replaceChildren();$('revise').hidden=true;
+ return run({q,terms,routes,back:[]},routes[0],1,true);
+};
+$('revise').onsubmit=e=>{
+ e.preventDefault();const route=normalize($('exact').value);
+ if(route&&session&&!active)return run(session,route,1);
+};
+$('go').disabled=false;
+
+
+// Changing modes does not send the question. Both forms keep their own output.
+function setMode(analysis){
+ $('show-search').setAttribute('aria-pressed',String(!analysis));
+ $('show-analysis').setAttribute('aria-pressed',String(analysis));
+ $('heading').textContent=analysis?'担当省庁の候補を調べる':'質問と答弁を探す';
+ $('guidance').textContent=analysis?'対象や求める措置を含め、12文字以上で入力してください。':'調べたいことを、そのまま文章で入力してください。';
+ $('analysis-panel').hidden=!analysis;
+ $('live-panel').hidden=analysis;
+ $('go').hidden=analysis;
+ $('submit').hidden=!analysis;
+ $('question').setAttribute('form',analysis?'form':'search');
+}
+$('show-search').onclick=()=>setMode(false);
+$('show-analysis').onclick=()=>setMode(true);
+$('form').addEventListener('submit',()=>{
+ const q=$('question').value.trim();
+ $('analysis-label').textContent=q.length>=12?'判定する質問　'+q:'';
+ if(q.length<12)$('results').hidden=true;
+});
+})();

@@ -1,0 +1,75 @@
+// Run the two published scripts together. No network, Worker or model calls.
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import {readFile} from 'node:fs/promises';
+
+const read=file=>readFile(new URL('../../dist/'+file,import.meta.url),'utf8');
+const html=await read('index.html');
+function element(hidden=false){
+  return {hidden,children:[],listeners:{},innerHTML:'',value:'',
+    setAttribute(k,v){this[k]=v},
+    addEventListener(k,fn){(this.listeners[k]??=[]).push(fn)},
+    append(child){this.children.push(child)},
+    querySelectorAll(){return []},
+    replaceChildren(){this.children=[]}};
+}
+const elements=new Map();
+for(const [,id,attrs] of html.matchAll(/ id="([^"]+)"([^>]*)>/g)){
+  assert(!elements.has(id),id);
+  elements.set(id,element(attrs.includes('hidden')));
+}
+elements.set('list',element());
+const el=id=>elements.get(id);
+const calls=[];
+let payload,now=0;
+const sandbox=vm.createContext({
+  document:{getElementById:el,createElement:()=>element()},
+  Intl,AbortController,setTimeout,clearTimeout,URLSearchParams,
+  Date:{now:()=>now+=4000},
+  fetch:async url=>{
+    calls.push(new URL(url));
+    return {ok:!!payload,status:503,json:async()=>payload};
+  }
+});
+for(const file of ['app.js','search.js']){
+  assert(html.includes('src="'+file+'?v='));
+  vm.runInContext(await read(file),sandbox);
+}
+const event={preventDefault(){}};
+const question='学校給食を無料にしてほしい';
+el('question').value=question;
+el('question').oninput();
+assert.equal(calls.length,0);
+const ask=i=>({speechOrder:i,speaker:'質問者',speakerGroup:'会派',speech:'学校給食の無償化について伺います。'});
+const reply=i=>({speechOrder:i,speaker:'答弁者',speakerPosition:'文部科学大臣',speech:'<test>必要な支援を行います。'});
+const data=rows=>({numberOfRecords:1,meetingRecord:[{issueID:'121305254X00520240213',date:'2024-02-13',nameOfHouse:'衆議院',nameOfMeeting:'委員会',speechRecord:rows}]});
+const search=()=>el('search').onsubmit(event);
+payload={...data([ask(1),reply(2)]),numberOfRecords:9,nextRecordPosition:9};
+await search();
+assert.equal(calls.length,1);
+assert.equal(calls[0].searchParams.get('any'),'学校給食 無償化');
+assert.match(el('list').innerHTML,/&lt;test&gt;/);
+assert.match(el('list').innerHTML,/121305254X00520240213\/2/);
+assert.equal(el('results').innerHTML,'');
+el('show-analysis').onclick();
+assert.equal(el('question').value,question);
+assert.equal(el('question').form,'form');
+assert(el('live-panel').hidden && !el('analysis-panel').hidden);
+assert.equal(el('form').listeners.submit.length,2);
+el('show-search').onclick();
+assert.equal(el('question').form,'search');
+assert.equal(calls.length,1);
+payload=data(Array.from({length:80},(_,i)=>i%2?reply(i+1):ask(i+1)));
+await el('actions').children.find(b=>b.textContent==='次の会議を調べる').onclick();
+assert.equal(calls.at(-1).searchParams.get('startRecord'),'9');
+assert.equal(el('list').innerHTML.split('<article>').length-1,24);
+payload=data([ask(1),reply(3)]);
+await search();
+assert.match(el('list').innerHTML,/特定できません/);
+assert.equal(calls.length,4);
+payload=null;
+await search();
+assert.match(el('live-status').textContent,/503/);
+assert.equal(el('retry').hidden,false);
+assert(calls.every(u=>u.origin+u.pathname==='https://kokkai.ndl.go.jp/api/meeting'));
+console.log('Live transcript lookup, paging, cap, gap, escaping, error and mode isolation passed.');
