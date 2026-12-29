@@ -88,6 +88,15 @@ function planSearch(q){
  const raw=groups.map(g=>g.text).filter(usable);
  const actions=synonyms.slice(0,9).filter(g=>g.some(t=>q.includes(t)));
  let focus=raw.filter(t=>!actions.some(g=>g.includes(t))&&!/^(?:する|やめ|やっ|始め|やる|進め|行う|求め|見る|聞き|知り|教え|増や|減ら|よる|置く|変え|思い|受け|取る|きく|限っ|なぜ|どう)/u.test(t));
+ // Single-character subjects separated by particles disappear from compound
+ // extraction. Preserve them without breaking apart an existing compound.
+ const singles=[...words.segment(q)].filter(w=>w.isWordLike &&
+   /^\p{Script=Han}$/u.test(w.segment) &&
+   /^(?:[をやとのがはもにへ、]|$)/u.test(q.slice(w.index+1)) &&
+   !/^[私我方等時今国何件点年円日月]$/u.test(w.segment) &&
+   !raw.some(t=>t.includes(w.segment))).map(w=>w.segment);
+ if(singles.length&&(!focus.length||q.startsWith(singles[0])||singles.length>1))
+   focus=[...singles,...focus];
  if(!focus.length)focus=raw;
  if(!focus.length)focus=[...words.segment(q)].filter(w=>w.isWordLike&&usable(w.segment)).map(w=>w.segment);
  if(!focus.length)focus=[q.slice(0,36)];
@@ -99,12 +108,18 @@ function planSearch(q){
  const primary=main[0],sub=main[1],act=actions[0]?.[0];
  const routes=[];
  const add=(...a)=>{let v=[...new Set(a.filter(Boolean))].join(' ').trim();if(v&&!routes.includes(v))routes.push(v)};
+ if(singles.length&&primary===singles[0]){
+   // Keep the concrete objects and normalize the verb of the requested change.
+   // For a chain of verbs the action nearest the object comes first.
+   const predicates=actions.map(g=>({noun:g[0],at:Math.min(...g.map(w=>q.indexOf(w)).filter(i=>i>=0))})).sort((a,b)=>a.at-b.at);
+   for(const {noun} of predicates.slice(0,2))add(primary,sub,noun);
+ }
  if(sub){
    add(primary,sub,main[2]);
    if(main[2]&&!/[いしるた]..?$/.test(main[2]))add(primary,main[2]);
    add(primary,sub);
    if(parts(sub).length>=2)add(primary,parts(sub)[0]);
-   
+
  }else if(act)add(primary,act);
  for(const g of synonyms.slice(9)){
    const from=g.find(t=>primary.includes(t));
@@ -165,12 +180,16 @@ function extract(data,route,terms){
    const x=ask.text,y=fold(s.speech),a=required.filter(t=>x.includes(t)),b=required.filter(t=>y.includes(t));sequence++;
    if(!required.every(t=>x.includes(t)||y.includes(t)))continue;
    if(sequence>1&&!b.length)continue;
+   // A long intervention may switch topics before asking the minister.
+   // Keep question-only hits when a search term still occurs near its end.
+   if(!b.length&&x.length>850&&!required.some(t=>x.slice(-500).includes(t)))continue;
    if(!together(x,y,required))continue;
    if(m.nameOfMeeting==='本会議'&&x.length>1600&&!b.length&&y.length>1200)continue;
    let score=4+(a.length===required.length?4:0)+(b.length===required.length?5:0);
    if(a.length&&b.length)score+=4;
    if(orderedTerms(y,required))score+=19;
    if(orderedTerms(x,required))score+=16;
+   if(orderedTerms(x.slice(-500),required))score+=4;
    if(a.some(t=>x.slice(-300).includes(t)))score+=2;
    if(!a.length&&x.length>2000)score-=2;
    if(/[かで]。|伺|お尋ね|質問|お答え|いかが|願い/.test(x.slice(-220)))score+=2;
@@ -199,7 +218,7 @@ function ranked(chunks){
  return {book:Object.fromEntries(pairs.flat().map(k=>[k,book[k]])),pairs};
 }
 
-function highlightTerms(row){return [...new Set(row.terms.flatMap(t=>t.split(' ')).filter(t=>t.length>1&&t.length<=26&&!/^\d{9}[A-Z]/.test(t)))].sort((a,b)=>b.length-a.length)}
+function highlightTerms(row){return [...new Set(row.terms.flatMap(t=>t.split(' ')).filter(t=>t.length>0&&t.length<=26&&!/^\d{9}[A-Z]/.test(t)))].sort((a,b)=>b.length-a.length)}
 function highlight(text,terms){
  const re=terms.map(s=>s.replace(/[^a-zA-Z0-9\p{L}\p{N}ー]/gu,'\\$&')).join('|');
  if(!re)return esc(text);

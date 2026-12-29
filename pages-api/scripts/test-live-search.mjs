@@ -36,6 +36,16 @@ for(const file of ['app.js','search.js']){
   vm.runInContext(await read(file),sandbox);
 }
 const event={preventDefault(){}};
+for(const [query,expected] of [
+  ['犬や猫を店で売るのをやめてほしい','犬 猫 販売'],
+  ['米の値段を下げてほしい','米 値段'],
+  ['研究開発税制をやめるべきでは','研究開発税制 廃止'],
+  ['マンションの管理組合が充電器を置く際、住民の合意はどう得ればいいですか','マンション 管理組合 充電']
+]){
+  el('question').value=query;
+  el('question').oninput();
+  assert(el('preview').textContent.includes(expected), el('preview').textContent);
+}
 const question='学校給食を無料にしてほしい';
 el('question').value=question;
 el('question').oninput();
@@ -67,6 +77,9 @@ payload=data([ask(1),reply(3)]);
 await search();
 assert.match(el('list').innerHTML,/特定できません/);
 assert.equal(calls.length,4);
+payload=data([{...ask(1),speech:ask(1).speech+'別の議題について。'.repeat(120)},reply(2)]);
+await search();
+assert.match(el('list').innerHTML,/特定できません/);
 payload=null;
 await search();
 assert.match(el('live-status').textContent,/503/);
