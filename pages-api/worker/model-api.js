@@ -194,6 +194,64 @@ async function recordQuotaPause(ctx) {
     headers: { 'cache-control': `public, max-age=${Math.max(1, Math.ceil((quotaBlockedUntil - Date.now()) / 1000))}` },
   })), ctx);
 }
+const searchPlansInFlight = new Map();
+
+async function searchPlanResponse(request, env, ctx) {
+  const respond = (body, status = 200) => withCors(Response.json(body, {
+    status, headers: { 'Cache-Control': 'no-store' },
+  }));
+  if (request.headers.get('Origin') !== frontendOrigin) return respond({ status: 'unavailable' }, 403);
+  if (request.headers.get('Content-Type')?.split(';')[0] !== 'text/plain')
+    return respond({ status: 'invalid_question' }, 415);
+
+  // Bound the input even when the caller omits Content-Length.
+  const reader = request.body?.getReader();
+  if (!reader) return respond({ status: 'invalid_question' }, 400);
+  const decoder = new TextDecoder();
+  let question = '', bytes = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > 4800) {
+        await reader.cancel();
+        return respond({ status: 'invalid_question' }, 413);
+      }
+      question += decoder.decode(value, { stream: true });
+    }
+    question = (question + decoder.decode()).normalize('NFKC').trim();
+  } catch {
+    return respond({ status: 'invalid_question' }, 400);
+  } finally {
+    reader.releaseLock();
+  }
+  if (question.length < 2 || question.length > 1200 || !/[\p{L}\p{N}]/u.test(question))
+    return respond({ status: 'invalid_question' }, 400);
+
+  if (!semanticConfiguration(env).ready) return respond({ status: 'unavailable' }, 503);
+  if (await knownQuotaPause(env)) return respond({ status: 'quota_exhausted' }, 429);
+
+  const pending = searchPlansInFlight.get(question);
+  if (pending) return (await pending).clone();
+  if (searchPlansInFlight.size >= 1) return respond({ status: 'busy' }, 429);
+
+  const inference = (async () => {
+    const result = await prepareSemanticPlan(question, env, fetch, null, { singleAttempt: true });
+    if (result.status === 'ready') return respond({ status: 'ready', queries: result.queries });
+    if (result.error_code === 'quota_exhausted') {
+      await recordQuotaPause(ctx);
+      return respond({ status: 'quota_exhausted' }, 429);
+    }
+    return respond({ status: result.error_code === 'model_busy' ? 'busy' : 'unavailable' }, 503);
+  })();
+  searchPlansInFlight.set(question, inference);
+  try {
+    return (await inference).clone();
+  } finally {
+    searchPlansInFlight.delete(question);
+  }
+}
 async function cachedRoute(first, second, focus, question, env, ctx = {}) {
   const started = Date.now();
   const config = semanticConfiguration(env);
@@ -270,6 +328,9 @@ async function cachedRoute(first, second, focus, question, env, ctx = {}) {
 export default {
   async fetch(request, env = {}, ctx = {}) {
     const url = new URL(request.url);
+    if (request.method === "POST" && url.pathname === "/api/search-plan") {
+      return searchPlanResponse(request, env, ctx);
+    }
     if (request.method === "GET" && url.pathname === "/api/status") {
       const ready = semanticConfiguration(env).ready, paused = ready && await knownQuotaPause(env);
       return withCors(Response.json({ routing_version: publicRoutingVersion, assessment_method: 'semantic',

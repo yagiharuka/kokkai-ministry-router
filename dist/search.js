@@ -263,12 +263,44 @@ const tell=msg=>{$('live-status').hidden=!msg;$('live-status').textContent=msg};
 const nfmt=n=>Number(n).toLocaleString('ja-JP');
 function updatePreview(){
  let q=tidy($('question').value);
- $('preview').textContent=q?'検索語　'+planSearch(q).routes[0]:'';
+ $('preview').textContent=q?'元の検索語　'+planSearch(q).routes[0]:'';
 }
 $('question').oninput=updatePreview;
 $('question').onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing&&(e.metaKey||e.ctrlKey)){e.preventDefault();
  if(!$('analysis-panel').hidden){if(!$('submit').disabled)$('form').requestSubmit($('submit'))}
  else if(!active)$('search').requestSubmit()}};
+const searchPlanUrl = 'https://kokkai-ministry-router.haru620328.workers.dev/api/search-plan';
+async function chooseSearchRoutes(state, op) {
+ const control = op.ctl = new AbortController();
+ const timer = setTimeout(() => control.abort(), 15000);
+ tell('AIが質問を読み、会議録の検索語を考えています…');
+ try {
+  const response = await fetch(searchPlanUrl, {
+    method: 'POST', body: state.q, credentials: 'omit', referrerPolicy: 'no-referrer', signal: control.signal,
+  });
+  const data = await response.json();
+  if (response.ok && data.status === 'ready' && Array.isArray(data.queries)) {
+   const terms = data.queries.filter(value => typeof value === 'string' &&
+     value.length >= 2 && value.length <= 80 && /^[\p{L}\p{N}々ー・ ]+$/u.test(value))
+     .map(value => normalize(value)).filter(Boolean);
+   if (terms.length) {
+    const aiQueries = [...new Set(terms)].slice(0, 4);
+    const [first, original] = [aiQueries[0], state.routes[0]];
+    state.routes = [...new Set([first, original, ...aiQueries, ...state.routes])];
+    state.notice = 'AIの検索語　' + aiQueries.join(' ／ ');
+    return;
+   }
+  }
+  state.notice = data.status === 'quota_exhausted'
+    ? 'AIの無料枠が上限に達したため、元の検索語で調べました。'
+    : 'AIの検索語を取得できなかったため、元の検索語で調べました。';
+ } catch {
+  state.notice = 'AIの検索語を取得できなかったため、元の検索語で調べました。';
+ } finally {
+  clearTimeout(timer);
+  op.ctl = null;
+ }
+}
 function makeUrl(route,start){
  return 'https://kokkai.ndl.go.jp/api/meeting?any='+encodeURIComponent(route)+'&recordPacking=json&maximumRecords=8&startRecord='+start;
 }
@@ -308,6 +340,12 @@ async function run(state,route,start,automatic=false){
  $('retry').hidden=true;
  let history='';
  try{
+  if (automatic) {
+   await chooseSearchRoutes(state, op);
+   if (op.stopped) throw Error('中止しました。');
+   route = state.routes[0];
+   $('plan-note').textContent = state.notice;
+  }
   for(let attempt=0;attempt<2;attempt++){
    const data=await getBatch(route,start,op);
    if(op.stopped)throw Error('中止しました。');
@@ -338,7 +376,7 @@ $('search').onsubmit=e=>{
  const q=tidy($('question').value);
  if(!q||!/[0-9\p{L}]/u.test(q)){tell('検索したい質問や語句を入力してください。');return}
  const {terms,routes}=planSearch(q);
- session=null;book={};$('live-results').hidden=true;$('stats').textContent='';$('actions').replaceChildren();$('content').replaceChildren();$('revise').hidden=true;
+ session=null;book={};$('plan-note').textContent='';$('live-results').hidden=true;$('stats').textContent='';$('actions').replaceChildren();$('content').replaceChildren();$('revise').hidden=true;
  return run({q,terms,routes,back:[]},routes[0],1,true);
 };
 $('revise').onsubmit=e=>{
