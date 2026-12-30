@@ -21,7 +21,7 @@ for(const [,id,attrs] of html.matchAll(/ id="([^"]+)"([^>]*)>/g)){
 elements.set('list',element());
 const el=id=>elements.get(id);
 const calls=[];
-let payload,now=0,modelReply={status:'unavailable'};
+let payload,now=0,reviewBody,reviewReply,modelReply={status:'unavailable'};
 const sandbox=vm.createContext({
   document:{getElementById:el,createElement:()=>element()},
   Intl,AbortController,setTimeout,clearTimeout,URLSearchParams,
@@ -33,7 +33,12 @@ const sandbox=vm.createContext({
       assert.equal(options.body,elements.get('question').value);
       return {ok:modelReply.status==='ready',json:async()=>modelReply};
     }
-    return {ok:!!payload,status:503,json:async()=>payload};
+    if(new URL(url).pathname==='/api/search-pairs'){
+      reviewBody=JSON.parse(options.body);
+      return {ok:reviewReply?.status==='ready',json:async()=>reviewReply??{status:'unavailable'}};
+    }
+    const result=typeof payload==='function'?payload(new URL(url).searchParams.get('any')):payload;
+    return {ok:!!result,status:503,json:async()=>result};
   }
 });
 for(const file of ['app.js','search.js']){
@@ -91,35 +96,39 @@ await search();
 assert.match(el('live-status').textContent,/503/);
 assert.equal(el('retry').hidden,false);
 const plans = calls.filter(u=>u.pathname==='/api/search-plan').length;
-modelReply={status:'ready',queries:['学校給食費 無償化','給食費 無償化','<b>']};
-payload=data([{...ask(1),speech:'学校給食費の無償化について伺います。'},{...reply(2),speech:'学校給食費の無償化を支援いたします。'}]);
+modelReply={status:'ready',queries:['学校給食 無償化','給食費 無料化','<b>'],context:['給食費']};
+payload=route=>route.startsWith('学校給食')?data([ask(1),reply(2)]):data([
+  {...ask(3),speech:'給食費の無料化について伺います。'},
+  {...reply(4),speech:'給食費の無料化に向け、学校給食の制度を見直します。'},
+  {...ask(5),speech:'給食費の無料化はすでに実施していますか。'},
+  {...reply(6),speech:'給食費の低減策を実施しています。'},
+]);
+reviewReply={status:'ready',decisions:{'1':'direct','2':'related','3':'reject'},checked:3};
+const beforeReview=calls.length;
 await search();
-assert.equal(calls.at(-2).pathname,'/api/search-plan');
-assert.equal(calls.at(-1).searchParams.get('any'),'学校給食費 無償化');
+assert.deepEqual(calls.slice(beforeReview).map(u=>[u.pathname,u.searchParams.get('any')]),
+  [['/api/search-plan',null],['/api/meeting','学校給食 無償化'],['/api/meeting','給食費 無料化'],['/api/search-pairs',null]]);
+assert.equal(reviewBody.question,question);
+assert.equal(reviewBody.candidates.length,3);
+assert(reviewBody.candidates.some(p=>p.question.includes('伺います')&&p.answer.includes('制度を見直します')));
+assert.match(el('content').innerHTML,/直接関連 1組 ／ 参考 1組/);
+assert.equal(el('list').innerHTML.split('<article>').length-1,2);
+assert(el('list').innerHTML.includes('121305254X00520240213/4'));
 assert.match(el('plan-note').textContent,/AIの検索語/);
 assert(!el('plan-note').textContent.includes('<b>'));
-assert(el('actions').children.some(b=>b.textContent==='「学校給食 無償化」で探す'));
-await el('actions').children.find(b=>b.textContent==='「学校給食 無償化」で探す').onclick();
 assert.equal(calls.filter(u=>u.pathname==='/api/search-plan').length,plans+1);
 assert.equal(el('results').innerHTML,'');
-// If the first AI wording has no close exchange, check the next AI
-// wording and then the original terms. Never call the model again.
+reviewReply={status:'unavailable'};
+await search();
+assert.match(el('stats').textContent,/関連性未確認/);
+assert.equal(el('list').innerHTML.split('<article>').length-1,3);
 modelReply={status:'ready',queries:['無関係な造語','別の造語']};
 payload=data([ask(1),reply(2)]);
 const beforeFallback=calls.length;
 await search();
-assert.deepEqual(calls.slice(beforeFallback).map(u=>u.searchParams.get('any')),
-  [null,'無関係な造語','別の造語','学校給食 無償化']);
-// A pair can match in the question alone. Keep searching when the answer
-// does not mention the requested issue, without spending another AI call.
-modelReply={status:'ready',queries:['学校給食 無償化','給食費 無料化']};
-payload=data([{...ask(1),speech:'学校給食の無償化と給食費の無料化について伺います。'},reply(2)]);
-const beforeWeakAnswer=calls.length;
-await search();
-assert.deepEqual(calls.slice(beforeWeakAnswer).map(u=>u.searchParams.get('any')),
-  [null,'学校給食 無償化','給食費 無料化']);
-assert.match(el('stats').textContent,/答弁で論点を確認できず/);
-assert.match(el('list').innerHTML,/121305254X00520240213\/2/);
+assert.deepEqual(calls.slice(beforeFallback).map(u=>u.pathname),
+  ['/api/search-plan','/api/meeting','/api/meeting','/api/meeting','/api/search-pairs']);
+assert.equal(calls.at(-2).searchParams.get('any'),'学校給食 無償化');
 modelReply={status:'quota_exhausted'};
 await search();
 assert.match(el('plan-note').textContent,/無料枠が上限/);
