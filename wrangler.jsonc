@@ -14,7 +14,8 @@
       "binding": "AI"
     },
     "vars": {
-      "CLOUDFLARE_WORKERS_PLAN": "free"
+      "CLOUDFLARE_WORKERS_PLAN": "free",
+      "SEARCH_PLAN_DIAGNOSTICS": "1"
     }
   }
 }

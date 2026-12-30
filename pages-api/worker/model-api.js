@@ -243,7 +243,10 @@ async function searchPlanResponse(request, env, ctx) {
       await recordQuotaPause(ctx);
       return respond({ status: 'quota_exhausted' }, 429);
     }
-    return respond({ status: result.error_code === 'model_busy' ? 'busy' : 'unavailable' }, 503);
+    return respond({
+      status: result.error_code === 'model_busy' ? 'busy' : 'unavailable',
+      ...(env.SEARCH_PLAN_DIAGNOSTICS === '1' && result.failureStage ? { failure: result.failureStage } : {}),
+    }, 503);
   })();
   searchPlansInFlight.set(question, inference);
   try {
@@ -335,6 +338,7 @@ export default {
       const ready = semanticConfiguration(env).ready, paused = ready && await knownQuotaPause(env);
       return withCors(Response.json({ routing_version: publicRoutingVersion, assessment_method: 'semantic',
         model_provider: 'cloudflare', model_ready: ready, can_analyze: Boolean(ready && !paused),
+        search_plan_version: 2,
         ...(paused ? { assessment_error: 'quota_exhausted', quota_reset_at: new Date(paused).toISOString() } : {}),
         paid_fallback: false }, { headers: { 'cache-control': 'no-store' } }));
     }
