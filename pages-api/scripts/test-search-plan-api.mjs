@@ -14,8 +14,8 @@ const env = {
     modelCalls++;
     assert.equal(model, '@cf/openai/gpt-oss-20b');
     assert.equal(JSON.parse(payload.messages[1].content).question, question);
-    assert.equal(payload.max_tokens, 1536);
-    assert.equal(payload.reasoning_effort,'low');
+    assert.equal(payload.max_tokens, 2048);
+    assert.equal(payload.reasoning_effort,'medium');
     assert.equal(payload.response_format.type,'json_object');
     if (mode === 'error') throw Error('transient');
     if (mode === 'quota') throw Error('daily neuron quota exceeded');

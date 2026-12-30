@@ -102,6 +102,14 @@ assert(el('actions').children.some(b=>b.textContent==='「学校給食 無償化
 await el('actions').children.find(b=>b.textContent==='「学校給食 無償化」で探す').onclick();
 assert.equal(calls.filter(u=>u.pathname==='/api/search-plan').length,plans+1);
 assert.equal(el('results').innerHTML,'');
+// If the first AI wording has no close exchange, check the next AI
+// wording and then the original terms. Never call the model again.
+modelReply={status:'ready',queries:['無関係な造語','別の造語']};
+payload=data([ask(1),reply(2)]);
+const beforeFallback=calls.length;
+await search();
+assert.deepEqual(calls.slice(beforeFallback).map(u=>u.searchParams.get('any')),
+  [null,'無関係な造語','別の造語','学校給食 無償化']);
 modelReply={status:'quota_exhausted'};
 await search();
 assert.match(el('plan-note').textContent,/無料枠が上限/);

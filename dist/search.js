@@ -272,7 +272,7 @@ $('question').onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing&&(e.metaKey||e.ct
 const searchPlanUrl = 'https://kokkai-ministry-router.haru620328.workers.dev/api/search-plan';
 async function chooseSearchRoutes(state, op) {
  const control = op.ctl = new AbortController();
- const timer = setTimeout(() => control.abort(), 15000);
+ const timer = setTimeout(() => control.abort(), 23000);
  tell('AIが質問を読み、会議録の検索語を考えています…');
  try {
   const response = await fetch(searchPlanUrl, {
@@ -285,8 +285,8 @@ async function chooseSearchRoutes(state, op) {
      .map(value => normalize(value)).filter(Boolean);
    if (terms.length) {
     const aiQueries = [...new Set(terms)].slice(0, 4);
-    const [first, original] = [aiQueries[0], state.routes[0]];
-    state.routes = [...new Set([first, original, ...aiQueries, ...state.routes])];
+    state.automaticRoutes = [...new Set([...aiQueries.slice(0, 2), state.routes[0]])];
+    state.routes = [...new Set([...state.automaticRoutes, ...state.routes, ...aiQueries])];
     state.notice = 'AIの検索語　' + aiQueries.join(' ／ ');
     return;
    }
@@ -346,15 +346,16 @@ async function run(state,route,start,automatic=false){
    route = state.routes[0];
    $('plan-note').textContent = state.notice;
   }
-  for(let attempt=0;attempt<2;attempt++){
+  const attempts = automatic ? (state.automaticRoutes ?? state.routes.slice(0, 2)) : [route];
+  for(let attempt=0;attempt<attempts.length;attempt++){
    const data=await getBatch(route,start,op);
    if(op.stopped)throw Error('中止しました。');
    const n=(data.meetingRecord||[]).length,total=+data.numberOfRecords;
    const terms=[...new Set([...route.split(' '),...state.terms])];
    const page=ranked([extract(data,route,terms)]);
    const info='「'+route+'」に該当する会議　'+nfmt(total)+'件'+(n?'　｜　'+nfmt(start)+'〜'+nfmt(start+n-1)+'件目を確認':'');
-   if(!page.pairs.length&&automatic&&!attempt&&state.routes[1]){
-    history=info+'　質疑候補なし。\n';route=state.routes[1];start=1;
+   if(!page.pairs.length&&attempt+1<attempts.length){
+    history+=info+'　質疑候補なし。\n';route=attempts[attempt+1];start=1;
     $('stats').textContent=history;$('live-results').hidden=false;
     continue;
    }
