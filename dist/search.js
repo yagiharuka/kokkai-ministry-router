@@ -285,7 +285,8 @@ async function chooseSearchRoutes(state, op) {
      .map(value => normalize(value)).filter(Boolean);
    if (terms.length) {
     const aiQueries = [...new Set(terms)].slice(0, 4);
-    state.automaticRoutes = [...new Set([...aiQueries.slice(0, 2), state.routes[0]])];
+    state.aiRoutes = aiQueries.slice(0, 2);
+    state.automaticRoutes = [...new Set([...state.aiRoutes, state.routes[0]])];
     state.routes = [...new Set([...state.automaticRoutes, ...state.routes, ...aiQueries])];
     const context = Array.isArray(data.context) ? data.context.filter(value =>
       typeof value === 'string' && /^[\p{L}\p{N}々ー・]{2,32}$/u.test(value)).slice(0, 4) : [];
@@ -341,7 +342,11 @@ async function run(state,route,start,automatic=false){
  const op=active={stopped:false};
  $('go').disabled=true;$('cancel').hidden=false;$('live-results').inert=true;
  $('retry').hidden=true;
- let history='';
+ let history='', reference;
+ const showPage=page=>{
+  if(state.current){state.back.push(state.current);if(state.back.length>6)state.back.shift()}
+  state.current=page;session=state;tell('');repaint();
+ };
  try{
   if (automatic) {
    await chooseSearchRoutes(state, op);
@@ -357,17 +362,25 @@ async function run(state,route,start,automatic=false){
    const terms=[...new Set([...route.split(' '),...state.terms])];
    const page=ranked([extract(data,route,terms)]);
    const info='「'+route+'」に該当する会議　'+nfmt(total)+'件'+(n?'　｜　'+nfmt(start)+'〜'+nfmt(start+n-1)+'件目を確認':'');
-   if(!page.pairs.length&&attempt+1<attempts.length){
-    history+=info+'　質疑候補なし。\n';route=attempts[attempt+1];start=1;
-    $('stats').textContent=history;$('live-results').hidden=false;
-    continue;
-   }
-   if(state.current){state.back.push(state.current);if(state.back.length>6)state.back.shift()}
    const next=Number(data.nextRecordPosition)||start+n;
-   state.current={...page,q:state.q,route,terms,next:n&&next>start&&next<=total?next:0,info:history+info};
-   session=state;tell('');repaint();return;
+   const result={...page,q:state.q,route,terms,next:n&&next>start&&next<=total?next:0,info:history+info};
+   // A matching question by itself does not establish that the next answer
+   // addresses the same issue. Keep those pairs available while trying another wording.
+   const topic=fold(route).split(' ').at(-1);
+   const checkAnswer=automatic&&state.aiRoutes?.includes(route);
+   const hasAnswerTopic=!checkAnswer||page.pairs.some(([,key])=>fold(page.book[key][6]).includes(topic));
+   if(page.pairs.length&&hasAnswerTopic){showPage(result);return}
+   if(page.pairs.length&&!reference)reference=result;
+   if(attempt+1===attempts.length){
+    showPage(reference?{...reference,info:history+info+'\n検索語が質問側にある候補も含みます。答弁の原文を確認してください。'}:result);
+    return;
+   }
+   history+=info+(page.pairs.length?'　答弁で論点を確認できず、次の検索語へ。':'　質疑候補なし。')+'\n';
+   route=attempts[attempt+1];start=1;
+   $('stats').textContent=history;$('live-results').hidden=false;
   }
  }catch(e){
+  if(reference&&!op.stopped)showPage(reference);
   tell(op.stopped?'検索を中止しました。':e.name==='AbortError'?'応答に時間がかかっています。少し待って再検索してください。':e instanceof TypeError||e instanceof SyntaxError?'国会図書館に接続できませんでした。通信環境を確認して再検索してください。':e.message);
   $('retry').hidden=op.stopped;$('retry').onclick=()=>run(state,route,start);
  }finally{

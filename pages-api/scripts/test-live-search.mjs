@@ -92,7 +92,7 @@ assert.match(el('live-status').textContent,/503/);
 assert.equal(el('retry').hidden,false);
 const plans = calls.filter(u=>u.pathname==='/api/search-plan').length;
 modelReply={status:'ready',queries:['学校給食費 無償化','給食費 無償化','<b>']};
-payload=data([{...ask(1),speech:'学校給食費の無償化について伺います。'},reply(2)]);
+payload=data([{...ask(1),speech:'学校給食費の無償化について伺います。'},{...reply(2),speech:'学校給食費の無償化を支援いたします。'}]);
 await search();
 assert.equal(calls.at(-2).pathname,'/api/search-plan');
 assert.equal(calls.at(-1).searchParams.get('any'),'学校給食費 無償化');
@@ -110,6 +110,16 @@ const beforeFallback=calls.length;
 await search();
 assert.deepEqual(calls.slice(beforeFallback).map(u=>u.searchParams.get('any')),
   [null,'無関係な造語','別の造語','学校給食 無償化']);
+// A pair can match in the question alone. Keep searching when the answer
+// does not mention the requested issue, without spending another AI call.
+modelReply={status:'ready',queries:['学校給食 無償化','給食費 無料化']};
+payload=data([{...ask(1),speech:'学校給食の無償化と給食費の無料化について伺います。'},reply(2)]);
+const beforeWeakAnswer=calls.length;
+await search();
+assert.deepEqual(calls.slice(beforeWeakAnswer).map(u=>u.searchParams.get('any')),
+  [null,'学校給食 無償化','給食費 無料化']);
+assert.match(el('stats').textContent,/答弁で論点を確認できず/);
+assert.match(el('list').innerHTML,/121305254X00520240213\/2/);
 modelReply={status:'quota_exhausted'};
 await search();
 assert.match(el('plan-note').textContent,/無料枠が上限/);
