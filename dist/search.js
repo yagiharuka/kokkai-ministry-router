@@ -287,6 +287,9 @@ async function chooseSearchRoutes(state, op) {
     const aiQueries = [...new Set(terms)].slice(0, 4);
     state.automaticRoutes = [...new Set([...aiQueries.slice(0, 2), state.routes[0]])];
     state.routes = [...new Set([...state.automaticRoutes, ...state.routes, ...aiQueries])];
+    const context = Array.isArray(data.context) ? data.context.filter(value =>
+      typeof value === 'string' && /^[\p{L}\p{N}々ー・]{2,32}$/u.test(value)).slice(0, 4) : [];
+    state.terms = [...new Set([...state.terms, ...context])];
     state.notice = 'AIの検索語　' + aiQueries.join(' ／ ');
     return;
    }

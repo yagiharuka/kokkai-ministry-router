@@ -238,7 +238,7 @@ async function searchPlanResponse(request, env, ctx) {
 
   const inference = (async () => {
     const result = await prepareSemanticPlan(question, env, fetch, null, { singleAttempt: true });
-    if (result.status === 'ready') return respond({ status: 'ready', queries: result.queries });
+    if (result.status === 'ready') return respond({ status: 'ready', queries: result.queries, context: result.context });
     if (result.error_code === 'quota_exhausted') {
       await recordQuotaPause(ctx);
       return respond({ status: 'quota_exhausted' }, 429);
@@ -338,7 +338,7 @@ export default {
       const ready = semanticConfiguration(env).ready, paused = ready && await knownQuotaPause(env);
       return withCors(Response.json({ routing_version: publicRoutingVersion, assessment_method: 'semantic',
         model_provider: 'cloudflare', model_ready: ready, can_analyze: Boolean(ready && !paused),
-        search_plan_version: 4,
+        search_plan_version: 5,
         ...(paused ? { assessment_error: 'quota_exhausted', quota_reset_at: new Date(paused).toISOString() } : {}),
         paid_fallback: false }, { headers: { 'cache-control': 'no-store' } }));
     }

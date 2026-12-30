@@ -19,7 +19,10 @@ const env = {
     assert.equal(payload.response_format.type,'json_object');
     if (mode === 'error') throw Error('transient');
     if (mode === 'quota') throw Error('daily neuron quota exceeded');
-    return { response: { queries: ['奨学金 所得連動返還', '貸与型奨学金 返還月額'] } };
+    return { response: { alternatives: [
+      {subject:'奨学金',issue:'所得連動返還'},
+      {subject:'貸与型奨学金',issue:'返還月額'},
+    ], context:['卒業後','<script>'] } };
   } },
 };
 
@@ -30,7 +33,7 @@ assert.equal(modelCalls,0);
 const result = await worker.fetch(post(question),env);
 assert.equal(result.headers.get('Access-Control-Allow-Origin'),origin);
 assert.equal(result.headers.get('Cache-Control'),'no-store');
-assert.deepEqual(await result.json(),{status:'ready',queries:['奨学金 所得連動返還','貸与型奨学金 返還月額']});
+assert.deepEqual(await result.json(),{status:'ready',queries:['奨学金 所得連動返還','貸与型奨学金 返還月額'],context:['卒業後']});
 assert.equal(modelCalls,1);
 mode='error';
 assert.equal((await worker.fetch(post(question),env)).status,503);
