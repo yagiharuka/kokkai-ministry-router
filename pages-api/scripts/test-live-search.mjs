@@ -21,14 +21,24 @@ for(const [,id,attrs] of html.matchAll(/ id="([^"]+)"([^>]*)>/g)){
 elements.set('list',element());
 const el=id=>elements.get(id);
 const calls=[];
-let payload,now=0;
+let payload,now=0,reviewBody,reviewReply,modelReply={status:'unavailable'};
 const sandbox=vm.createContext({
   document:{getElementById:el,createElement:()=>element()},
   Intl,AbortController,setTimeout,clearTimeout,URLSearchParams,
   Date:{now:()=>now+=4000},
-  fetch:async url=>{
+  fetch:async (url, options)=>{
     calls.push(new URL(url));
-    return {ok:!!payload,status:503,json:async()=>payload};
+    if (new URL(url).pathname==='/api/search-plan') {
+      assert.equal(options.method,'POST');
+      assert.equal(options.body,elements.get('question').value);
+      return {ok:modelReply.status==='ready',json:async()=>modelReply};
+    }
+    if(new URL(url).pathname==='/api/search-pairs'){
+      reviewBody=JSON.parse(options.body);
+      return {ok:reviewReply?.status==='ready',json:async()=>reviewReply??{status:'unavailable'}};
+    }
+    const result=typeof payload==='function'?payload(new URL(url).searchParams.get('any')):payload;
+    return {ok:!!result,status:503,json:async()=>result};
   }
 });
 for(const file of ['app.js','search.js']){
@@ -56,8 +66,9 @@ const data=rows=>({numberOfRecords:1,meetingRecord:[{issueID:'121305254X00520240
 const search=()=>el('search').onsubmit(event);
 payload={...data([ask(1),reply(2)]),numberOfRecords:9,nextRecordPosition:9};
 await search();
-assert.equal(calls.length,1);
-assert.equal(calls[0].searchParams.get('any'),'学校給食 無償化');
+assert.equal(calls.length,2);
+assert.equal(calls[0].pathname,'/api/search-plan');
+assert.equal(calls[1].searchParams.get('any'),'学校給食 無償化');
 assert.match(el('list').innerHTML,/&lt;test&gt;/);
 assert.match(el('list').innerHTML,/121305254X00520240213\/2/);
 assert.equal(el('results').innerHTML,'');
@@ -68,7 +79,7 @@ assert(el('live-panel').hidden && !el('analysis-panel').hidden);
 assert.equal(el('form').listeners.submit.length,2);
 el('show-search').onclick();
 assert.equal(el('question').form,'search');
-assert.equal(calls.length,1);
+assert.equal(calls.length,2);
 payload=data(Array.from({length:80},(_,i)=>i%2?reply(i+1):ask(i+1)));
 await el('actions').children.find(b=>b.textContent==='次の会議を調べる').onclick();
 assert.equal(calls.at(-1).searchParams.get('startRecord'),'9');
@@ -76,7 +87,7 @@ assert.equal(el('list').innerHTML.split('<article>').length-1,24);
 payload=data([ask(1),reply(3)]);
 await search();
 assert.match(el('list').innerHTML,/特定できません/);
-assert.equal(calls.length,4);
+assert.equal(calls.length,6);
 payload=data([{...ask(1),speech:ask(1).speech+'別の議題について。'.repeat(120)},reply(2)]);
 await search();
 assert.match(el('list').innerHTML,/特定できません/);
@@ -84,5 +95,42 @@ payload=null;
 await search();
 assert.match(el('live-status').textContent,/503/);
 assert.equal(el('retry').hidden,false);
-assert(calls.every(u=>u.origin+u.pathname==='https://kokkai.ndl.go.jp/api/meeting'));
+const plans = calls.filter(u=>u.pathname==='/api/search-plan').length;
+modelReply={status:'ready',queries:['学校給食 無償化','給食費 無料化','<b>'],context:['給食費']};
+payload=route=>route.startsWith('学校給食')?data([ask(1),reply(2)]):data([
+  {...ask(3),speech:'給食費の無料化について伺います。'},
+  {...reply(4),speech:'給食費の無料化に向け、学校給食の制度を見直します。'},
+  {...ask(5),speech:'給食費の無料化はすでに実施していますか。'},
+  {...reply(6),speech:'給食費の低減策を実施しています。'},
+]);
+reviewReply={status:'ready',decisions:{'1':'direct','2':'related','3':'reject'},checked:3};
+const beforeReview=calls.length;
+await search();
+assert.deepEqual(calls.slice(beforeReview).map(u=>[u.pathname,u.searchParams.get('any')]),
+  [['/api/search-plan',null],['/api/meeting','学校給食 無償化'],['/api/meeting','給食費 無料化'],['/api/search-pairs',null]]);
+assert.equal(reviewBody.question,question);
+assert.equal(reviewBody.candidates.length,3);
+assert(reviewBody.candidates.some(p=>p.question.includes('伺います')&&p.answer.includes('制度を見直します')));
+assert.match(el('content').innerHTML,/直接関連 1組 ／ 参考 1組/);
+assert.equal(el('list').innerHTML.split('<article>').length-1,2);
+assert(el('list').innerHTML.includes('121305254X00520240213/4'));
+assert.match(el('plan-note').textContent,/AIの検索語/);
+assert(!el('plan-note').textContent.includes('<b>'));
+assert.equal(calls.filter(u=>u.pathname==='/api/search-plan').length,plans+1);
+assert.equal(el('results').innerHTML,'');
+reviewReply={status:'unavailable'};
+await search();
+assert.match(el('stats').textContent,/関連性未確認/);
+assert.equal(el('list').innerHTML.split('<article>').length-1,3);
+modelReply={status:'ready',queries:['無関係な造語','別の造語']};
+payload=data([ask(1),reply(2)]);
+const beforeFallback=calls.length;
+await search();
+assert.deepEqual(calls.slice(beforeFallback).map(u=>u.pathname),
+  ['/api/search-plan','/api/meeting','/api/meeting','/api/meeting','/api/search-pairs']);
+assert.equal(calls.at(-2).searchParams.get('any'),'学校給食 無償化');
+modelReply={status:'quota_exhausted'};
+await search();
+assert.match(el('plan-note').textContent,/無料枠が上限/);
+assert.equal(calls.at(-1).searchParams.get('any'),'学校給食 無償化');
 console.log('Live transcript lookup, paging, cap, gap, escaping, error and mode isolation passed.');

@@ -18,7 +18,8 @@
 <span id="length">0 / 1200字</span>
 <section id="live-panel">
 <div id="preview"></div>
-<div class="sub">質問から取り出した検索語を国立国会図書館に送信し、両院の全期間を検索します。候補がない場合は、検索語を変えてもう一度調べます。AI判定は行いません。</div>
+<div class="sub">CloudflareのAIで検索語を作り、取得した質問・答弁の抜粋を入力文と照合します。国立国会図書館には検索語を送ります。</div>
+<p class="sub" id="plan-note"></p>
 <div class="status"><span id="live-status" role="status" hidden></span><button class="choice" id="cancel" hidden>中止</button><button class="choice" id="retry" hidden>再試行</button></div>
 <section id="live-results" hidden>
 <div id="stats"></div><div id="actions"></div>
@@ -32,7 +33,7 @@
 <p id="message" role="status" hidden></p>
 <section id="results" class="results" aria-live="polite" hidden></section>
 </section>
-<footer>出典　<a href="https://kokkai.ndl.go.jp/" rel="noopener noreferrer" target="_blank">国立国会図書館「国会会議録検索システム」</a><br>会議録検索では一度に最大8会議を読み、議員の発言と続く政府側の発言から関連する候補を最大24組表示します。質問と答弁の対応や正式な所管は、原文でご確認ください。肩書は当時のものです。</footer></main>
+<footer>出典　<a href="https://kokkai.ndl.go.jp/" rel="noopener noreferrer" target="_blank">国立国会図書館「国会会議録検索システム」</a><br>検索語ごとに最大8会議を取得し、議員の質問と政府答弁を最大24組照合します。質問と答弁の対応や正式な所管は、原文でご確認ください。肩書は当時のものです。</footer></main>
 <script src="app.js?v=20261221-93"></script>
-<script src="search.js?v=20261229-2"></script>
+<script src="search.js?v=20261231-1"></script>
 </body></html>

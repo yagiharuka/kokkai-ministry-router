@@ -157,7 +157,7 @@ function orderedTerms(text,terms){
   return true;
  });
 }
-function extract(data,route,terms){
+function extract(data,route,terms,broad=false){
  const required=fold(route).split(' '),out=[],idx=new Map();
  for(const m of data.meetingRecord||[]){
   if(!/^[0-9a-z]{21}$/i.test(m.issueID)||!Array.isArray(m.speechRecord))continue;
@@ -178,13 +178,19 @@ function extract(data,route,terms){
    }
    if(!ask||s.speaker===ask.row[2]||s.speech.length<8)continue;
    const x=ask.text,y=fold(s.speech),a=required.filter(t=>x.includes(t)),b=required.filter(t=>y.includes(t));sequence++;
-   if(!required.every(t=>x.includes(t)||y.includes(t)))continue;
-   if(sequence>1&&!b.length)continue;
-   // A long intervention may switch topics before asking the minister.
-   // Keep question-only hits when a search term still occurs near its end.
-   if(!b.length&&x.length>850&&!required.some(t=>x.slice(-500).includes(t)))continue;
-   if(!together(x,y,required))continue;
-   if(m.nameOfMeeting==='本会議'&&x.length>1600&&!b.length&&y.length>1200)continue;
+   if(broad){
+    // The meeting may match far from this exchange. Keep the search's
+    // subject and let the full-question review check optional restrictions.
+    if(!x.includes(required[0])&&!y.includes(required[0]))continue;
+    if(sequence>1&&!b.length&&!terms.some(t=>t.length>=2&&y.includes(fold(t))))continue;
+   }else{
+    if(!required.every(t=>x.includes(t)||y.includes(t)))continue;
+    if(sequence>1&&!b.length)continue;
+    // A long intervention may switch topics before asking the minister.
+    if(!b.length&&x.length>850&&!required.some(t=>x.slice(-500).includes(t)))continue;
+    if(!together(x,y,required))continue;
+    if(m.nameOfMeeting==='本会議'&&x.length>1600&&!b.length&&y.length>1200)continue;
+   }
    let score=4+(a.length===required.length?4:0)+(b.length===required.length?5:0);
    if(a.length&&b.length)score+=4;
    if(orderedTerms(y,required))score+=19;
@@ -198,7 +204,8 @@ function extract(data,route,terms){
     score+=Math.min(t.length,6)*((x.includes(t)?.6:0)+(y.includes(t)?.65:0));
    }
    idx.set(ask.key,ask.row);idx.set(key,row);
-   out.push({score,q:ask.key,a:key,date:m.date});
+   if(broad&&m.nameOfMeeting==='本会議')score-=9;
+   out.push({score,q:ask.key,a:key,date:m.date,route});
   }
  }
  return {out,idx};
@@ -209,13 +216,40 @@ function ranked(chunks){
   if(!uniq.has(r.a)||r.score>uniq.get(r.a).score)uniq.set(r.a,r);
   book[r.q]=idx.get(r.q);book[r.a]=idx.get(r.a);
  }
- const pairs=[],seen=new Map();
+ const pairs=[],sources={},seen=new Map();
  for(const r of [...uniq.values()].sort((a,b)=>b.score-a.score||b.date.localeCompare(a.date)||a.a.localeCompare(b.a))){
   if((seen.get(r.q)||0)>=3)continue;
-  seen.set(r.q,(seen.get(r.q)||0)+1);pairs.push([r.q,r.a]);
+  seen.set(r.q,(seen.get(r.q)||0)+1);pairs.push([r.q,r.a]);sources[r.a]=r.route;
   if(pairs.length===24)break;
  }
- return {book:Object.fromEntries(pairs.flat().map(k=>[k,book[k]])),pairs};
+ return {book:Object.fromEntries(pairs.flat().map(k=>[k,book[k]])),pairs,sources};
+}
+
+// Select up to two bounded, verbatim windows from each speaker. A second
+// window can retain the reply opening or show the distinct qualifying phrase.
+function focusExcerpt(text, terms, limit){
+ const source=text.trim();
+ if(source.length<=limit)return source;
+ const folded=fold(source);
+ const features=[...new Set(terms.map(fold).filter(t=>t.length>=2))];
+ const width=Math.floor((limit-13)/2), starts=new Set([0,Math.max(0,source.length-width)]);
+ for(const term of features){
+  let hit=-1,count=0;
+  while(count++<8&&(hit=folded.indexOf(term,hit+1))>=0){
+   starts.add(Math.min(source.length-width,Math.max(0,hit-58)));
+  }
+ }
+ const windows=[...starts].map(start=>{
+  const quote=source.slice(start,start+width), matching=features.filter(t=>fold(quote).includes(t));
+  return {start,quote,matching,score:matching.reduce((sum,t)=>sum+Math.min(t.length,8),0)};
+ }).sort((a,b)=>b.score-a.score||a.start-b.start);
+ const first=windows[0];
+ const second=windows.filter(w=>Math.abs(w.start-first.start)>=width).sort((a,b)=>{
+  const added=w=>w.matching.filter(t=>!first.matching.includes(t)).length*4+w.score;
+  return added(b)-added(a)||a.start-b.start;
+ })[0];
+ if(!second)return source.slice(first.start,first.start+limit);
+ return [first,second].sort((a,b)=>a.start-b.start).map(w=>w.quote).join('\n[…省略…]\n');
 }
 
 function highlightTerms(row){return [...new Set(row.terms.flatMap(t=>t.split(' ')).filter(t=>t.length>0&&t.length<=26&&!/^\d{9}[A-Z]/.test(t)))].sort((a,b)=>b.length-a.length)}
@@ -224,10 +258,10 @@ function highlight(text,terms){
  if(!re)return esc(text);
  return text.split(new RegExp('('+re+')','g')).map((v,i)=>i%2?'<mark>'+esc(v)+'</mark>':esc(v)).join('')
 }
-function turn(k,ans,terms,route){
+function turn(k,ans,terms,route,excerpt){
  const s=book[k],text=s[6].trim();
- let part=text;
- if(text.length>295){
+ let part=excerpt||text;
+ if(!excerpt&&text.length>295){
   const hits=terms.map(w=>ans?text.indexOf(w):text.lastIndexOf(w)).filter(i=>i>=0);
   const required=fold(route).split(' ');
   let hit=hits[0]??(ans?0:text.length);
@@ -245,14 +279,17 @@ function turn(k,ans,terms,route){
 }
 function render(r){
  const count=r.pairs.length;
- $('content').innerHTML='<div class="tools"><h2>質疑の候補　'+count+'組</h2></div><div class="sub">'+esc(r.q)+'</div><div class="row"><details><summary>関連語と強調表示</summary>'+esc(r.terms.join(' ／ '))+'</details></div><div id="list"></div>';
+ const headline=r.judgments?'直接関連 '+r.direct+'組 ／ 参考 '+r.related+'組'+(r.uncertain?' ／ 保留 '+r.uncertain+'組':''):'質疑の候補　'+count+'組';
+ $('content').innerHTML='<div class="tools"><h2>'+headline+'</h2></div><div class="sub">'+esc(r.q)+'</div><div class="row"><details><summary>関連語と強調表示</summary>'+esc(r.terms.join(' ／ '))+'</details></div><div id="list"></div>';
  const terms=highlightTerms(r);
  let visible=0;
  $('list').innerHTML=r.pairs.map(([q,a])=>{
    const s=book[a],d=a.split('/')[0].slice(-8);
    const open=visible++===0;
-   return '<article><details '+(open?'open':'')+'><summary><div class="meta"><span>'+d.slice(0,4)+'年'+Number(d.slice(4,6))+'月'+Number(d.slice(-2))+'日</span><span>'+esc(s[0])+' '+esc(s[1])+'</span></div><div class="people"><strong>'+esc(book[q][2])+' の質問</strong><span>／</span><strong>'+esc(s[2])+' の答弁</strong><small>'+esc(s[3])+'</small></div></summary>'+turn(q,false,terms,r.route)+turn(a,true,terms,r.route)+'</details></article>'
-  }).join('')||'<div class="empty">今回確認した範囲では質疑の組を特定できませんでした。検索語を短くするか、会議の続きがあれば次の結果をお試しください。</div>';
+   const sourceRoute=r.sources?.[a]??r.route;
+   const label={direct:'直接関連',related:'参考',uncertain:'判断保留'}[r.judgments?.[a]]??'';
+   return '<article><details '+(open?'open':'')+'><summary><div class="meta"><span>'+d.slice(0,4)+'年'+Number(d.slice(4,6))+'月'+Number(d.slice(-2))+'日</span><span>'+esc(s[0])+' '+esc(s[1])+'</span>'+(label?'<span>'+label+'</span>':'')+'</div><div class="people"><strong>'+esc(book[q][2])+' の質問</strong><span>／</span><strong>'+esc(s[2])+' の答弁</strong><small>'+esc(s[3])+'</small></div></summary>'+turn(q,false,terms,sourceRoute,r.excerpts?.[a]?.question)+turn(a,true,terms,sourceRoute,r.excerpts?.[a]?.answer)+'</details></article>'
+  }).join('')||'<div class="empty">'+(r.judgments?'取得した質疑に、この質問に関連すると確認できたものはありませんでした。':'今回確認した範囲では質疑の組を特定できませんでした。')+'検索語や会議の続きもお試しください。</div>';
   for(const b of $('list').querySelectorAll('[data-more]')){
    const elem=b.parentNode,snippet=elem.innerHTML.slice(0,elem.innerHTML.lastIndexOf('<button'));
    b.onclick=()=>{const expanded=b.textContent==='発言を全文表示';elem.innerHTML=expanded?highlight(book[b.dataset.more][6].trim(),terms):snippet;b.textContent=expanded?'抜粋に戻す':'発言を全文表示';elem.append(b);if(!expanded)elem.scrollIntoView({block:'nearest'})};
@@ -263,12 +300,81 @@ const tell=msg=>{$('live-status').hidden=!msg;$('live-status').textContent=msg};
 const nfmt=n=>Number(n).toLocaleString('ja-JP');
 function updatePreview(){
  let q=tidy($('question').value);
- $('preview').textContent=q?'検索語　'+planSearch(q).routes[0]:'';
+ $('preview').textContent=q?'元の検索語　'+planSearch(q).routes[0]:'';
 }
 $('question').oninput=updatePreview;
 $('question').onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing&&(e.metaKey||e.ctrlKey)){e.preventDefault();
  if(!$('analysis-panel').hidden){if(!$('submit').disabled)$('form').requestSubmit($('submit'))}
  else if(!active)$('search').requestSubmit()}};
+const searchApi = 'https://kokkai-ministry-router.haru620328.workers.dev/api';
+async function chooseSearchRoutes(state, op) {
+ const control = op.ctl = new AbortController();
+ const timer = setTimeout(() => control.abort(), 23000);
+ tell('AIが質問を読み、会議録の検索語を考えています…');
+ try {
+  const response = await fetch(searchApi+'/search-plan', {
+    method: 'POST', body: state.q, credentials: 'omit', referrerPolicy: 'no-referrer', signal: control.signal,
+  });
+  const data = await response.json();
+  if (response.ok && data.status === 'ready' && Array.isArray(data.queries)) {
+   const terms = data.queries.filter(value => typeof value === 'string' &&
+     value.length >= 2 && value.length <= 80 && /^[\p{L}\p{N}々ー・ ]+$/u.test(value))
+     .map(value => normalize(value)).filter(Boolean);
+   if (terms.length) {
+    const aiQueries = [...new Set(terms)].slice(0, 3);
+    state.aiRoutes = aiQueries;
+    state.originalRoute = state.routes[0];
+    state.routes = [...new Set([...aiQueries, ...state.routes])];
+    const context = Array.isArray(data.context) ? data.context.filter(value =>
+      typeof value === 'string' && /^[\p{L}\p{N}々ー・]{2,32}$/u.test(value)).slice(0, 8) : [];
+    state.context = context;
+    state.terms = [...new Set([...context, ...state.terms])];
+    state.notice = 'AIの検索語　' + aiQueries.join(' ／ ');
+    return;
+   }
+  }
+  state.notice = data.status === 'quota_exhausted'
+    ? 'AIの無料枠が上限に達したため、元の検索語で調べました。'
+    : 'AIの検索語を取得できなかったため、元の検索語で調べました。';
+ } catch {
+  state.notice = 'AIの検索語を取得できなかったため、元の検索語で調べました。';
+ } finally {
+  clearTimeout(timer);
+  op.ctl = null;
+ }
+}
+async function reviewShortlist(page, state, op) {
+ if(!page.pairs.length)return page;
+ const candidates=page.pairs.map(([q,a],i)=>{
+  const terms=[...page.sources[a].split(' '),...(state.context??[]),...state.terms];
+  return {id:String(i+1),question:focusExcerpt(page.book[q][6],terms,520),answer:focusExcerpt(page.book[a][6],terms,580)};
+ });
+ const control=op.ctl=new AbortController();
+ const timer=setTimeout(()=>control.abort(),32000);
+ tell('質問と答弁の両方を、入力された問いと照合しています…');
+ const unreviewed=msg=>({...page,info:page.info+'\n'+msg+'　以下は関連性未確認の候補です。'});
+ try{
+  const response=await fetch(searchApi+'/search-pairs',{
+   method:'POST',body:JSON.stringify({question:state.q,candidates}),credentials:'omit',referrerPolicy:'no-referrer',signal:control.signal,
+  });
+  const data=await response.json();
+  if(!response.ok||data.status!=='ready'||!data.decisions)return unreviewed(data.status==='quota_exhausted'
+   ?'無料枠の上限に達しました。':'関連性の確認を完了できませんでした。');
+  const judgments={},excerpts={},groups={direct:[],related:[],uncertain:[]};
+  for(const [i,pair] of page.pairs.entries()){
+   const decision=data.decisions[String(i+1)];
+   if(decision==='reject')continue;
+   const label=decision==='direct'||decision==='related'?decision:'uncertain';
+   const answer=pair[1];
+   judgments[answer]=label;excerpts[answer]=candidates[i];groups[label].push(pair);
+  }
+  return {...page,judgments,excerpts,direct:groups.direct.length,related:groups.related.length,uncertain:groups.uncertain.length,
+   pairs:[...groups.direct,...groups.related,...groups.uncertain],
+   info:page.info+'\n関連性を確認した候補　'+Math.min(candidates.length,Number(data.checked)||0)+' / '+candidates.length+'組'};
+ }catch{
+  return unreviewed('関連性の確認を完了できませんでした。');
+ }finally{clearTimeout(timer);op.ctl=null}
+}
 function makeUrl(route,start){
  return 'https://kokkai.ndl.go.jp/api/meeting?any='+encodeURIComponent(route)+'&recordPacking=json&maximumRecords=8&startRecord='+start;
 }
@@ -296,7 +402,7 @@ function repaint(){
   const b=document.createElement('button');b.textContent=label;b.type='button';b.className='choice';b.onclick=fun;$('actions').append(b);
  }
  if(session.back.length)add('前の結果',()=>{if(active)return;session.current=session.back.pop();tell('');repaint()});
- if(r.next)add('次の会議を調べる',()=>run(session,r.route,r.next));
+ if(r.next)add('次の会議を調べる',()=>run(session,r.nextRoute??r.route,r.next));
  for(const route of session.routes)if(route!==r.route)add('「'+route+'」で探す',()=>run(session,route,1));
  $('revise').hidden=false;$('exact').value=r.route;
  $('live-results').hidden=false;
@@ -306,26 +412,49 @@ async function run(state,route,start,automatic=false){
  const op=active={stopped:false};
  $('go').disabled=true;$('cancel').hidden=false;$('live-results').inert=true;
  $('retry').hidden=true;
- let history='';
+ const chunks=[],pages=[];
+ const showPage=page=>{
+  if(state.current){state.back.push(state.current);if(state.back.length>6)state.back.shift()}
+  state.current=page;session=state;tell('');repaint();
+ };
+ const resultPage=()=>{
+  const preferred=pages.find(p=>p.next)||pages[0];
+  return {...ranked(chunks),q:state.q,route:pages[0].route,terms:[...new Set([...state.terms,...pages.flatMap(p=>p.route.split(' '))])],
+   next:preferred.next,nextRoute:preferred.route,info:pages.map(p=>p.info).join('\n')};
+ };
  try{
-  for(let attempt=0;attempt<2;attempt++){
+  if(automatic){
+   await chooseSearchRoutes(state,op);
+   if(op.stopped)throw Error('中止しました。');
+   $('plan-note').textContent=state.notice;
+  }
+  const planned=automatic&&state.aiRoutes?.length;
+  const attempts=planned?[...new Set([...state.aiRoutes.slice(0,2),state.aiRoutes[2]??state.originalRoute])]:
+   automatic?state.routes.slice(0,2):[route];
+  for(const [i,attempt] of attempts.entries()){
+   if(i===2&&ranked(chunks).pairs.length>=4)break;
+   route=attempt;
+   if(i)start=1;
    const data=await getBatch(route,start,op);
    if(op.stopped)throw Error('中止しました。');
    const n=(data.meetingRecord||[]).length,total=+data.numberOfRecords;
    const terms=[...new Set([...route.split(' '),...state.terms])];
-   const page=ranked([extract(data,route,terms)]);
-   const info='「'+route+'」に該当する会議　'+nfmt(total)+'件'+(n?'　｜　'+nfmt(start)+'〜'+nfmt(start+n-1)+'件目を確認':'');
-   if(!page.pairs.length&&automatic&&!attempt&&state.routes[1]){
-    history=info+'　質疑候補なし。\n';route=state.routes[1];start=1;
-    $('stats').textContent=history;$('live-results').hidden=false;
-    continue;
-   }
-   if(state.current){state.back.push(state.current);if(state.back.length>6)state.back.shift()}
+   const chunk=extract(data,route,terms,Boolean(planned));
+   chunks.push(chunk);
    const next=Number(data.nextRecordPosition)||start+n;
-   state.current={...page,q:state.q,route,terms,next:n&&next>start&&next<=total?next:0,info:history+info};
-   session=state;tell('');repaint();return;
+   const info='「'+route+'」に該当する会議　'+nfmt(total)+'件'+(n?'　｜　'+nfmt(start)+'〜'+nfmt(start+n-1)+'件目を確認':'');
+   pages.push({route,next:n&&next>start&&next<=total?next:0,info});
+   if(!planned&&chunk.out.length)break;
   }
+  const page=resultPage();
+  const result=state.aiRoutes?await reviewShortlist(page,state,op):page;
+  if(op.stopped)throw Error('中止しました。');
+  showPage(result);
  }catch(e){
+  if(pages.length&&!op.stopped){
+   const page=resultPage();
+   showPage({...page,info:page.info+'\n途中までに取得した候補です。'});
+  }
   tell(op.stopped?'検索を中止しました。':e.name==='AbortError'?'応答に時間がかかっています。少し待って再検索してください。':e instanceof TypeError||e instanceof SyntaxError?'国会図書館に接続できませんでした。通信環境を確認して再検索してください。':e.message);
   $('retry').hidden=op.stopped;$('retry').onclick=()=>run(state,route,start);
  }finally{
@@ -338,7 +467,7 @@ $('search').onsubmit=e=>{
  const q=tidy($('question').value);
  if(!q||!/[0-9\p{L}]/u.test(q)){tell('検索したい質問や語句を入力してください。');return}
  const {terms,routes}=planSearch(q);
- session=null;book={};$('live-results').hidden=true;$('stats').textContent='';$('actions').replaceChildren();$('content').replaceChildren();$('revise').hidden=true;
+ session=null;book={};$('plan-note').textContent='';$('live-results').hidden=true;$('stats').textContent='';$('actions').replaceChildren();$('content').replaceChildren();$('revise').hidden=true;
  return run({q,terms,routes,back:[]},routes[0],1,true);
 };
 $('revise').onsubmit=e=>{

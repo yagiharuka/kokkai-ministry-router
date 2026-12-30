@@ -1,6 +1,6 @@
 import { routingVersion, makePlan } from './routing-core.mjs';
 import { retrieveFastAssignments } from './fast-retrieval.mjs';
-import { prepareSemanticPlan, reviewCompactAssignments, semanticConfiguration } from './semantic-review.mjs';
+import { prepareSemanticPlan, reviewCompactAssignments, reviewSearchPairs, semanticConfiguration } from './semantic-review.mjs';
 import { runCacheWrite } from './background-cache.mjs';
 const frontendOrigin = "https://yagiharuka.github.io";
 const publicRoutingVersion = routingVersion;
@@ -194,6 +194,91 @@ async function recordQuotaPause(ctx) {
     headers: { 'cache-control': `public, max-age=${Math.max(1, Math.ceil((quotaBlockedUntil - Date.now()) / 1000))}` },
   })), ctx);
 }
+const searchInFlight = new Map();
+
+async function readSearchBody(request, maxBytes) {
+  const reader = request.body?.getReader();
+  if (!reader) return { status: 400 };
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let text = '', bytes = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > maxBytes) {
+        await reader.cancel();
+        return { status: 413 };
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    return { text: text + decoder.decode() };
+  } catch {
+    return { status: 400 };
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+const validSearchQuestion = value => typeof value === 'string' && value.length >= 2 &&
+  value.length <= 1200 && /[\p{L}\p{N}]/u.test(value);
+
+function parsePairReview(text) {
+  let report;
+  try { report = JSON.parse(text); } catch { return null; }
+  const question = typeof report?.question === 'string' ? report.question.trim() : '';
+  const candidates = report?.candidates;
+  if (!validSearchQuestion(question) || !Array.isArray(candidates) || candidates.length < 1 || candidates.length > 24) return null;
+  if (!candidates.every((row, index) => row?.id === String(index + 1) &&
+    typeof row.question === 'string' && row.question.length > 0 && row.question.length <= 520 &&
+    typeof row.answer === 'string' && row.answer.length > 0 && row.answer.length <= 580)) return null;
+  return { question, candidates: candidates.map(({ id, question, answer }) => ({ id, question, answer })) };
+}
+
+async function searchModelResponse(request, env, ctx, review = false) {
+  const respond = (body, status = 200) => withCors(Response.json(body, {
+    status, headers: { 'Cache-Control': 'no-store' },
+  }));
+  if (request.headers.get('Origin') !== frontendOrigin) return respond({ status: 'unavailable' }, 403);
+  if (request.headers.get('Content-Type')?.split(';')[0] !== 'text/plain')
+    return respond({ status: 'invalid_question' }, 415);
+
+  const body = await readSearchBody(request, review ? 90000 : 4800);
+  if (body.status) return respond({ status: 'invalid_question' }, body.status);
+  const input = review ? parsePairReview(body.text) : { question: body.text.normalize('NFKC').trim() };
+  if (!input || !validSearchQuestion(input.question)) return respond({ status: 'invalid_question' }, 400);
+
+  if (!semanticConfiguration(env).ready) return respond({ status: 'unavailable' }, 503);
+  if (await knownQuotaPause(env)) return respond({ status: 'quota_exhausted' }, 429);
+
+  const key = JSON.stringify(input);
+  const pending = searchInFlight.get(key);
+  if (pending) return (await pending).clone();
+  if (searchInFlight.size >= 1) return respond({ status: 'busy' }, 429);
+
+  const inference = (async () => {
+    const result = review ? await reviewSearchPairs(input.question, input.candidates, env)
+      : await prepareSemanticPlan(input.question, env, fetch, null, { singleAttempt: true });
+    if (result.status === 'ready') return respond(review
+      ? { status: 'ready', decisions: result.decisions, checked: result.checked }
+      : { status: 'ready', queries: result.queries, context: result.context });
+    const error = result.error_code ?? result.status;
+    if (error === 'quota_exhausted') {
+      await recordQuotaPause(ctx);
+      return respond({ status: 'quota_exhausted' }, 429);
+    }
+    return respond({
+      status: error === 'model_busy' ? 'busy' : 'unavailable',
+      ...(env.SEARCH_PLAN_DIAGNOSTICS === '1' && result.failureStage ? { failure: result.failureStage } : {}),
+    }, 503);
+  })();
+  searchInFlight.set(key, inference);
+  try {
+    return (await inference).clone();
+  } finally {
+    searchInFlight.delete(key);
+  }
+}
 async function cachedRoute(first, second, focus, question, env, ctx = {}) {
   const started = Date.now();
   const config = semanticConfiguration(env);
@@ -270,10 +355,17 @@ async function cachedRoute(first, second, focus, question, env, ctx = {}) {
 export default {
   async fetch(request, env = {}, ctx = {}) {
     const url = new URL(request.url);
+    if (request.method === "POST" && url.pathname === "/api/search-plan") {
+      return searchModelResponse(request, env, ctx);
+    }
+    if (request.method === "POST" && url.pathname === "/api/search-pairs") {
+      return searchModelResponse(request, env, ctx, true);
+    }
     if (request.method === "GET" && url.pathname === "/api/status") {
       const ready = semanticConfiguration(env).ready, paused = ready && await knownQuotaPause(env);
       return withCors(Response.json({ routing_version: publicRoutingVersion, assessment_method: 'semantic',
         model_provider: 'cloudflare', model_ready: ready, can_analyze: Boolean(ready && !paused),
+        search_plan_version: 8,
         ...(paused ? { assessment_error: 'quota_exhausted', quota_reset_at: new Date(paused).toISOString() } : {}),
         paid_fallback: false }, { headers: { 'cache-control': 'no-store' } }));
     }
