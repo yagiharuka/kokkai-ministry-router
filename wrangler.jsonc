@@ -8,5 +8,13 @@
   },
   "vars": {
     "CLOUDFLARE_WORKERS_PLAN": "free"
+  },
+  "previews": {
+    "ai": {
+      "binding": "AI"
+    },
+    "vars": {
+      "CLOUDFLARE_WORKERS_PLAN": "free"
+    }
   }
 }
