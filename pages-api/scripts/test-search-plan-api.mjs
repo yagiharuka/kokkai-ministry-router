@@ -15,8 +15,8 @@ const env = {
     assert.equal(model, '@cf/openai/gpt-oss-120b');
     const input = JSON.parse(payload.messages[1].content);
     assert.equal(input.question ?? input.proposed_question, question);
-    assert.equal(payload.max_tokens, 2048);
-    assert.equal(payload.reasoning_effort,'low');
+    assert.equal(payload.max_tokens, input.candidates ? 2048 : 2560);
+    assert.equal(payload.reasoning_effort,input.candidates ? 'low' : 'medium');
     assert.equal(payload.response_format.type,'json_object');
     if (mode === 'error') throw Error('transient');
     if (mode === 'quota') throw Error('daily neuron quota exceeded');
@@ -24,7 +24,7 @@ const env = {
       assert.equal(input.candidates[0].answer, '所得に連動して毎月の返還額が変わります。');
       return { response: { decisions: {'1':'direct','999':'direct'} } };
     }
-    return { response: { anchor:'奨学金', focus:'所得連動',
+    return { response: { anchor:'奨学金', focus:'所得連動見直し', broad_focus:'返還',
       alternate_anchor:'貸与型奨学金', alternate_focus:'返還月額',
       official_term:'所得連動返還型奨学金制度', context:['卒業後','<script>'] } };
   } },
@@ -37,7 +37,7 @@ assert.equal(modelCalls,0);
 const result = await worker.fetch(post(question),env);
 assert.equal(result.headers.get('Access-Control-Allow-Origin'),origin);
 assert.equal(result.headers.get('Cache-Control'),'no-store');
-assert.deepEqual(await result.json(),{status:'ready',queries:['奨学金 所得連動','所得連動返還型奨学金制度','貸与型奨学金 返還月額'],context:['所得連動','返還月額','卒業後']});
+assert.deepEqual(await result.json(),{status:'ready',queries:['奨学金 所得連動','奨学金 返還','所得連動返還型奨学金制度'],context:['所得連動','返還','返還月額','卒業後']});
 assert.equal(modelCalls,1);
 mode='error';
 assert.equal((await worker.fetch(post(question),env)).status,503);
