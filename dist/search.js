@@ -49,8 +49,12 @@ function isChair(speech) {
   return /^[○〇][^\s。]{0,60}?(?:委員長|議長|会長|座長)(?:代理)?(?:\([^)]{0,50}\))?(?:\s|$)/u.test(normalize(speech.speech));
 }
 function isQuestioner(speech) {
-  return Boolean(speech.speakerGroup) && !isChair(speech) &&
-    !/大臣|副大臣|政務官|政府参考人|長官|局長|審議官|統括官/.test(`${speech.speakerRole || ''} ${speech.speakerPosition || ''}`);
+  if (isChair(speech) || /大臣|副大臣|政務官|政府参考人|長官|局長|審議官|統括官/.test(
+    (speech.speakerRole || '')+' '+(speech.speakerPosition || ''))) return false;
+  // Some records omit the party, even though the speaker header identifies
+  // a member. Keep chair, witness and government roles out of this fallback.
+  return Boolean(speech.speakerGroup) ||
+    /^[○〇][^\s。]{1,60}?(?:委員|議員)(?:\([^)]{1,50}\))?(?:\s|$)/u.test(normalize(speech.speech));
 }
 const titleRules = [
   [/経済産業|通商産業|資源エネルギー庁|中小企業庁|特許庁/, '経済産業省'],
@@ -217,19 +221,39 @@ function extract(data,route,terms,broad=false){
  }
  return {out,idx};
 }
-function ranked(chunks){
- const uniq=new Map(),book=Object.create(null);
- for(const {out,idx} of chunks)for(const r of out){
-  if(!uniq.has(r.a)||r.score>uniq.get(r.a).score)uniq.set(r.a,r);
-  book[r.q]=idx.get(r.q);book[r.a]=idx.get(r.a);
+const candidateLimit=24;
+function rankPool(chunks){
+ const best=new Map();
+ for(const {out,idx} of chunks)for(const row of out){
+  if(!best.has(row.a)||row.score>best.get(row.a).row.score){
+   best.set(row.a,{row,question:idx.get(row.q),answer:idx.get(row.a)});
+  }
  }
- const pairs=[],sources={},seen=new Map();
- for(const r of [...uniq.values()].sort((a,b)=>b.score-a.score||b.date.localeCompare(a.date)||a.a.localeCompare(b.a))){
-  if((seen.get(r.q)||0)>=3)continue;
-  seen.set(r.q,(seen.get(r.q)||0)+1);pairs.push([r.q,r.a]);sources[r.a]=r.route;
-  if(pairs.length===24)break;
+ const sorted=[...best.values()].sort(({row:a},{row:b})=>b.score-a.score||b.date.localeCompare(a.date)||a.a.localeCompare(b.a));
+ if(sorted.length<=candidateLimit)return sorted;
+ const first=[],later=[],meetings=new Map(),questions=new Map();
+ for(const candidate of sorted){
+  const {row}=candidate,meeting=row.a.split('/')[0];
+  const meetingCount=meetings.get(meeting)||0,questionCount=questions.get(row.q)||0;
+  // Keep the strongest results. Then make room for other meetings and
+  // interventions. Entries not selected here stay available in later pages.
+  if(first.length>=candidateLimit||(first.length>=8&&(meetingCount>=4||questionCount>=2))){
+   later.push(candidate);
+   continue;
+  }
+  meetings.set(meeting,meetingCount+1);
+  questions.set(row.q,questionCount+1);
+  first.push(candidate);
  }
- return {book:Object.fromEntries(pairs.flat().map(k=>[k,book[k]])),pairs,sources};
+ return [...first,...later];
+}
+function candidatePage(pool,offset=0){
+ const entries=pool.slice(offset,offset+candidateLimit);
+ const pairs=entries.map(({row})=>[row.q,row.a]);
+ const book=Object.fromEntries(entries.flatMap(({row,question,answer})=>[[row.q,question],[row.a,answer]]));
+ const sources=Object.fromEntries(entries.map(({row})=>[row.a,row.route]));
+ const nextOffset=offset+pairs.length;
+ return {pairs,book,sources,pool,nextOffset:nextOffset<pool.length?nextOffset:0};
 }
 
 // Select up to two bounded, verbatim windows from each speaker. A second
@@ -327,6 +351,10 @@ async function chooseSearchRoutes(state, op) {
    if (terms.length) {
     const aiQueries = [...new Set(terms)].slice(0, 3);
     state.aiRoutes = aiQueries;
+    state.subject = typeof data.subject==='string'&&/^[\p{L}\p{N}々ー・]{2,16}$/u.test(data.subject)
+     ?data.subject:aiQueries[0].split(' ')[0];
+    state.committees = Array.isArray(data.committees)?data.committees.filter(name=>typeof name==='string'&&
+     /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー・]{1,20}(?:委員会|分科会|審査会|調査会)$/u.test(name)).slice(0,2):[];
     state.originalRoute = state.routes[0];
     state.routes = [...new Set([...aiQueries, ...state.routes])];
     const context = Array.isArray(data.context) ? data.context.filter(value =>
@@ -379,10 +407,79 @@ async function reviewShortlist(page, state, op) {
   return unreviewed('関連性の確認を完了できませんでした。');
  }finally{clearTimeout(timer);op.ctl=null}
 }
-function makeUrl(route,start){
- return 'https://kokkai.ndl.go.jp/api/meeting?any='+encodeURIComponent(route)+'&recordPacking=json&maximumRecords=8&startRecord='+start;
+const sameSource=(a,b)=>fold(a.route)===fold(b.route)&&(a.committee??'')===(b.committee??'');
+const sourceLabel=source=>source.route+(source.committee?'（'+source.committee.replaceAll(' ','・')+'）':'');
+function searchSources(routes){
+ const sources=[];
+ for(const route of routes.filter(Boolean)){
+  const source={route,start:1};
+  if(!sources.some(existing=>sameSource(existing,source)))sources.push(source);
+ }
+ return sources;
 }
-async function getBatch(route,start,op){
+// Standing committees listed by the House of Representatives and the
+// House of Councillors. Only used to validate a search filter.
+const standingCommittees=new Set([
+ '内閣','総務','法務','外務','外交防衛','財務金融','財政金融','文部科学','文教科学','厚生労働',
+ '農林水産','経済産業','国土交通','環境','安全保障','国家基本政策','予算','決算行政監視',
+ '決算','行政監視','議院運営','懲罰',
+].map(name=>name+'委員会'));
+function committeeFilter(name){
+ const title=name.replace(/^(?:衆議院|参議院|衆院|参院)/u,'');
+ if(!standingCommittees.has(title))return '';
+ // NDL uses partial matching. The shared suffix can include the
+ // corresponding committee in the other house despite different prefixes.
+ return title.match(/^\p{Script=Han}{2,}(\p{Script=Han}{2}委員会)$/u)?.[1]??title;
+}
+function alternateWording(state,original){
+ const [anchor,focus]=state.aiRoutes[0].split(' ');
+ if(!focus)return '';
+ const [alternateAnchor,alternateFocus]=original.route.split(' ');
+ if(alternateFocus){
+  const shorter=alternateFocus.replace(/(?:導入|設置|整備|拡充|促進)$/u,'');
+  return shorter.length>=3&&shorter!==alternateFocus?alternateAnchor+' '+shorter:'';
+ }
+ if(fold(original.route).includes(fold(focus))){
+  const core=state.context?.filter(term=>term.length>=3&&term.length<focus.length&&focus.includes(term))
+   .sort((a,b)=>b.length-a.length)[0];
+  if(core)return anchor+' '+core;
+ }
+ if(/に関する法律$/u.test(original.route)&&!state.q.includes(original.route)){
+  const originalTerms=state.originalRoute?.split(' ')??[];
+  if(originalTerms.filter(term=>term.length===1).length>=2)return state.originalRoute;
+ }
+ if(!original.route.includes(anchor)||!/(?:制度|対策|事業)$/u.test(original.route))return '';
+ // Generic programme descriptions can obscure the condition in the
+ // user's question. Use a distinct cue that the planner already proposed.
+ const cue=state.context?.find(term=>term.length>=4&&term.length<=12&&
+  !term.includes(anchor)&&!state.aiRoutes.some(route=>route.includes(term)));
+ if(!cue)return '';
+ const last=[...words.segment(cue)].at(-1);
+ const shorter=last?.index>=3&&focus.includes(last.segment)?cue.slice(0,last.index):cue;
+ return anchor+' '+shorter;
+}
+function chooseThirdSource(state,original,pages){
+ if(!original)return original;
+ const alternative=alternateWording(state,original);
+ if(alternative){
+  const broader={route:alternative,start:1};
+  if(!pages.some(page=>sameSource(page.source,broader)))return broader;
+ }
+ const meetings=new Map(pages.flatMap(page=>page.meetings.map(m=>[m.issueID,m.nameOfMeeting])));
+ const plenary=[...meetings.values()].filter(name=>name==='本会議').length;
+ if(state.subject&&meetings.size>=4&&plenary*4>=meetings.size*3&&pages.some(page=>page.next)){
+  // A long block of plenary records shouldn't use all three lookups.
+  const committee=state.committees?.map(committeeFilter).find(Boolean)||'委員会';
+  return {route:state.subject,committee,start:1};
+ }
+ return original;
+}
+function makeUrl(source){
+ const params=new URLSearchParams({any:source.route,recordPacking:'json',maximumRecords:'8',startRecord:String(source.start)});
+ if(source.committee)params.set('nameOfMeeting',source.committee);
+ return 'https://kokkai.ndl.go.jp/api/meeting?'+params;
+}
+async function getBatch(source,op){
  const delay=nextTime-Date.now();
  if(delay>0)await new Promise(resolve=>setTimeout(resolve,delay));
  if(op.stopped)throw Error('中止しました。');
@@ -390,7 +487,7 @@ async function getBatch(route,start,op){
  const ctl=op.ctl=new AbortController();
  const timer=setTimeout(()=>ctl.abort(),40000);
  try{
-  const res=await fetch(makeUrl(route,start),{signal:ctl.signal,credentials:'omit',referrerPolicy:'no-referrer',cache:'no-store'});
+  const res=await fetch(makeUrl(source),{signal:ctl.signal,credentials:'omit',referrerPolicy:'no-referrer',cache:'no-store'});
   if(!res.ok)throw Error('国会図書館から応答エラーが返りました（'+res.status+'）。しばらくして再検索してください。');
   const data=await res.json();
   if(!data||data.error||data.errors||data.numberOfRecords==null||!Number.isFinite(+data.numberOfRecords)||(+data.numberOfRecords>0&&!Array.isArray(data.meetingRecord)))throw Error('検索結果を取得できませんでした。条件を変えるか、時間をおいてお試しください。');
@@ -405,41 +502,57 @@ function paintResult(r){
  $('matched-terms').hidden=!r.terms.length;
  $('live-results').hidden=false;
 }
+function showResult(state,page){
+ if(state.current){state.back.push(state.current);if(state.back.length>6)state.back.shift()}
+ state.current=page;
+ session=state;
+ tell('');
+ repaint();
+}
 function repaint(){
- const r=session.current;
+ const state=session,r=state.current;
  paintResult(r);
  $('actions').replaceChildren();
  $('route-actions').replaceChildren();
  function add(label,fun,section='actions'){
   const b=document.createElement('button');b.textContent=label;b.type='button';b.className='choice';b.onclick=fun;$(section).append(b);
  }
- if(session.back.length)add('前の結果',()=>{if(active)return;session.current=session.back.pop();tell('');repaint()});
+ if(state.back.length)add('前の結果',()=>{if(active)return;state.current=state.back.pop();tell('');repaint()});
  if(r.retrievedPairs?.length>r.pairs.length){
-  add(r.showRetrieved?'AIの確認結果に戻る':'取得した全'+r.retrievedPairs.length+'組を見る',()=>{
+  add(r.showRetrieved?'AIの確認結果に戻る':'このページの全'+r.retrievedPairs.length+'組を見る',()=>{
    if(active)return;
    r.showRetrieved=!r.showRetrieved;
    repaint();
   });
  }
- if(r.next)add('次の会議を調べる',()=>run(session,r.nextRoute??r.route,r.next));
- for(const route of session.routes)if(route!==r.route)add('「'+route+'」で探す',()=>run(session,route,1),'route-actions');
+ if(r.nextOffset)add('取得済みの次の質疑を見る',()=>{
+  if(active)return;
+  const {q,route,terms,info,frontier,seenMeetings,seenAnswers}=r;
+  showResult(state,{...candidatePage(r.pool,r.nextOffset),q,route,terms,info,frontier,seenMeetings,seenAnswers,
+   notice:'取得済みの続きです。関連性は未確認です。'});
+ });
+ if(r.frontier.length)add('次の会議を調べる',()=>run(state,r.frontier[0],false,r));
+ for(const route of state.routes)if(route!==r.route)add('「'+route+'」で探す',()=>run(state,{route,start:1}), 'route-actions');
  $('revise').hidden=false;$('exact').value=r.route;
 }
-async function run(state,route,start,automatic=false){
+async function run(state,source,automatic=false,continuation=null){
  if(active)return;
  const op=active={stopped:false};
  $('go').disabled=true;$('cancel').hidden=false;
  $('retry').hidden=true;
- const chunks=[],pages=[];
- let previewed=false, failedRoute;
- const showPage=page=>{
-  if(state.current){state.back.push(state.current);if(state.back.length>6)state.back.shift()}
-  state.current=page;session=state;tell('');repaint();
- };
+ const chunks=[],pages=[],failed=[],sidelined=[];
+ const seenMeetings=new Set(continuation?.seenMeetings||[]);
+ const earlierAnswers=new Set(continuation?.seenAnswers||[]);
+ let previewed=false;
  const resultPage=()=>{
-  const preferred=pages.find(p=>p.next)||pages[0];
-  return {...ranked(chunks),q:state.q,route:pages[0].route,terms:[...new Set([...state.terms,...pages.flatMap(p=>p.route.split(' '))])],
-   next:preferred.next,nextRoute:preferred.route,info:pages.map(p=>p.info).join('\n')};
+  const nextSources=pages.filter(page=>page.next).map(page=>({...page.source,start:page.next}));
+  const frontier=[...(continuation?.frontier.slice(1)||[]),...sidelined,...nextSources];
+  const results=candidatePage(rankPool(chunks).filter(({row})=>!earlierAnswers.has(row.a)));
+  const info=[...pages.map(p=>p.info),...failed.map(x=>'「'+sourceLabel(x.source)+'」の取得に失敗しました。')];
+  info.push('取得した会議（累計・重複除く） '+seenMeetings.size+'件 ／ 今回の質疑 '+results.pool.length+'組');
+  return {...results,q:state.q,route:pages[0].source.route,
+   terms:[...new Set([...state.terms,...pages.flatMap(p=>p.source.route.split(' '))])],
+   frontier,seenMeetings:[...seenMeetings],seenAnswers:[...earlierAnswers,...results.pool.map(({row})=>row.a)],info:info.join('\n')};
  };
  try{
   if(automatic){
@@ -448,25 +561,35 @@ async function run(state,route,start,automatic=false){
    $('plan-note').textContent=state.notice;
   }
   const planned=automatic&&state.aiRoutes?.length;
-  const attempts=planned?[...new Set([...state.aiRoutes.slice(0,2),state.aiRoutes[2]??state.originalRoute])]:
-   automatic?state.routes.slice(0,2):[route];
+  const attempts=planned?searchSources([...state.aiRoutes,state.originalRoute]).slice(0,3):
+   automatic?searchSources(state.routes).slice(0,2):[source];
   for(const [i,attempt] of attempts.entries()){
-   route=attempt;
-   if(i)start=1;
+   source=i===2?chooseThirdSource(state,attempt,pages):attempt;
+   if(source!==attempt){
+    sidelined.push(attempt);
+    const otherCommittee=state.committees?.map(committeeFilter).find(name=>name&&name!==source.committee);
+    if(source.committee&&otherCommittee&&otherCommittee!==source.committee){
+     sidelined.push({...source,committee:otherCommittee});
+    }
+   }
    let data;
-   try{data=await getBatch(route,start,op)}catch(error){
-    if(op.stopped||!planned||!pages.length)throw error;
-    failedRoute=route;
-    break;
+   try{data=await getBatch(source,op);}catch(error){
+    if(op.stopped||!planned)throw error;
+    failed.push({source,error});
+    continue;
    }
    if(op.stopped)throw Error('中止しました。');
-   const n=(data.meetingRecord||[]).length,total=+data.numberOfRecords;
-   const terms=[...new Set([...route.split(' '),...state.terms])];
-   const chunk=extract(data,route,terms,Boolean(planned));
+   const meetings=data.meetingRecord||[],total=Number(data.numberOfRecords);
+   // A different wording can locate a new exchange in a known meeting.
+   // Exclude earlier answer IDs after pairing, so that exchange still gets a seat.
+   const terms=[...new Set([...source.route.split(' '),...state.terms])];
+   const chunk=extract(data,source.route,terms,Boolean(planned||continuation&&state.aiRoutes));
    chunks.push(chunk);
-   const next=Number(data.nextRecordPosition)||start+n;
-   const info='「'+route+'」に該当する会議　'+nfmt(total)+'件'+(n?'　｜　'+nfmt(start)+'〜'+nfmt(start+n-1)+'件目を確認':'');
-   pages.push({route,next:n&&next>start&&next<=total?next:0,info});
+   for(const m of meetings)seenMeetings.add(m.issueID);
+   const next=Number(data.nextRecordPosition)||source.start+meetings.length;
+   const info='「'+sourceLabel(source)+'」に該当する会議　'+nfmt(total)+'件'+
+    (meetings.length?'　｜　'+nfmt(source.start)+'〜'+nfmt(source.start+meetings.length-1)+'件目を確認':'');
+   pages.push({source,meetings,next:meetings.length&&next>source.start&&next<=total?next:0,info});
    if(!previewed&&chunk.out.length&&state.aiRoutes){
     paintResult({...resultPage(),notice:'取得できた質疑を表示しています。関連性は確認中です。'});
     $('actions').replaceChildren();
@@ -476,20 +599,20 @@ async function run(state,route,start,automatic=false){
    }
    if(!planned&&chunk.out.length)break;
   }
+  if(!pages.length)throw failed[0]?.error??Error('会議録を取得できませんでした。');
   const page=resultPage();
   const result=state.aiRoutes?await reviewShortlist(page,state,op):{...page,notice:state.notice};
   if(op.stopped)throw Error('中止しました。');
-  if(failedRoute){
-   showPage({...result,notice:[result.notice,'一部の会議録を取得できませんでした。取得できた範囲の結果です。'].filter(Boolean).join(' '),
-    info:result.info+'\n「'+failedRoute+'」の取得に失敗しました。'});
-   $('retry').hidden=false;$('retry').onclick=()=>run(state,failedRoute,1);
-  }else showPage(result);
+  if(failed.length){
+   showResult(state,{...result,notice:[result.notice,'一部の会議録を取得できませんでした。取得できた範囲の結果です。'].filter(Boolean).join(' ')});
+   $('retry').hidden=false;$('retry').onclick=()=>run(state,failed[0].source);
+  }else showResult(state,result);
  }catch(e){
   if(pages.length&&(!op.stopped||previewed)){
-   showPage({...resultPage(),notice:'途中までに取得した候補です。関連性は未確認です。'});
+   showResult(state,{...resultPage(),notice:'途中までに取得した候補です。関連性は未確認です。'});
   }
   tell(op.stopped?'検索を中止しました。':e.name==='AbortError'?'応答に時間がかかっています。少し待って再検索してください。':e instanceof TypeError||e instanceof SyntaxError?'国会図書館に接続できませんでした。通信環境を確認して再検索してください。':e.message);
-  $('retry').hidden=op.stopped;$('retry').onclick=()=>run(state,route,start);
+  $('retry').hidden=op.stopped;$('retry').onclick=()=>automatic?run(state,source,true):run(state,source,false,continuation);
  }finally{
   $('go').disabled=false;$('cancel').hidden=true;active=null;
  }
@@ -504,11 +627,11 @@ $('search').onsubmit=e=>{
  $('plan-note').textContent='';$('live-results').hidden=true;$('stats').textContent='';$('matched-terms').hidden=true;
  $('actions').replaceChildren();$('route-actions').replaceChildren();$('content').replaceChildren();$('revise').hidden=true;
  $('search-details').open=false;
- return run({q,terms,routes,back:[]},routes[0],1,true);
+ return run({q,terms,routes,back:[]},{route:routes[0],start:1},true);
 };
 $('revise').onsubmit=e=>{
  e.preventDefault();const route=normalize($('exact').value);
- if(route&&session&&!active)return run(session,route,1);
+ if(route&&session&&!active)return run(session,{route,start:1});
 };
 $('go').disabled=false;
 

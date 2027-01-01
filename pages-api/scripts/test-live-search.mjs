@@ -40,7 +40,7 @@ const sandbox=vm.createContext({
       const response=typeof reviewReply==='function'?await reviewReply():reviewReply;
       return {ok:response?.status==='ready',json:async()=>response??{status:'unavailable'}};
     }
-    const result=typeof payload==='function'?payload(new URL(url).searchParams.get('any')):payload;
+    const result=typeof payload==='function'?payload(new URL(url).searchParams.get('any'),new URL(url)):payload;
     return {ok:!!result,status:503,json:async()=>result};
   }
 });
@@ -118,7 +118,7 @@ assert.match(el('content').innerHTML,/直接関連 1組 ／ 参考 1組/);
 assert.equal(el('list').innerHTML.split('<article>').length-1,2);
 assert(el('list').innerHTML.includes('121305254X00520240213/4'));
 const callsBeforeInspection=calls.length;
-el('actions').children.find(b=>b.textContent==='取得した全3組を見る').onclick();
+el('actions').children.find(b=>b.textContent==='このページの全3組を見る').onclick();
 assert.equal(el('list').innerHTML.split('<article>').length-1,3);
 assert.match(el('list').innerHTML,/AIで除外/);
 el('actions').children.find(b=>b.textContent==='AIの確認結果に戻る').onclick();
@@ -195,4 +195,65 @@ await search();
 assert.match(el('content').innerHTML,/直接関連 1組/);
 assert.match(el('content').innerHTML,/一部の会議録を取得できませんでした/);
 assert(!el('retry').hidden);
+// A corpus search that lists only plenary meetings at the top should use
+// its final request for committee evidence, keeping the deferred wording.
+modelReply={status:'ready',queries:['学校給食 無償化','給食費 無料化','学校給食費 減免'],
+  subject:'学校給食',committees:['衆議院文部科学委員会','参議院文教科学委員会']};
+const makeMeeting=(n,rows,name,date='2024-02-13')=>({
+  ...data(rows).meetingRecord[0],issueID:'121305254X'+String(n).padStart(3,'0')+'20240213',
+  nameOfMeeting:name,date,
+});
+const focused=[{...ask(1),speakerGroup:null,speech:'○佐藤委員 学校給食を無償化する措置について伺います。'},
+  {...reply(2),speech:'学校給食の無償化について費用の支援を行います。'}];
+payload=(route,url)=>{
+  if(url.searchParams.has('nameOfMeeting'))return {numberOfRecords:1,meetingRecord:[makeMeeting(12,focused,'文教科学委員会')]};
+  if(route==='学校給食費 減免')return {numberOfRecords:1,meetingRecord:[makeMeeting(11,payloadThird,'予算委員会')]};
+  const seed=route==='学校給食 無償化'?1:5;
+  return {numberOfRecords:12,nextRecordPosition:5,meetingRecord:Array.from({length:4},(_,i)=>
+    makeMeeting(seed+i,seed===1?[ask(1),reply(2)]:[
+      {...ask(1),speech:'給食費の無料化について伺います。'},
+      {...reply(2),speech:'給食費の無料化について現在調べています。'},
+    ],'本会議'))};
+};
+const payloadThird=[
+  {...ask(1),speech:'学校給食費の減免をお願いします。'},
+  {...reply(2),speech:'学校給食費の減免を実施します。'},
+];
+reviewReply={status:'unavailable'};
+const beforeCommittee=calls.length;
+await search();
+assert.deepEqual(calls.slice(beforeCommittee).map(u=>[u.pathname,u.searchParams.get('any'),u.searchParams.get('nameOfMeeting')]),[
+  ['/api/search-plan',null,null],['/api/meeting','学校給食 無償化',null],['/api/meeting','給食費 無料化',null],
+  ['/api/meeting','学校給食','科学委員会'],['/api/search-pairs',null,null],
+]);
+assert(reviewBody.candidates.some(p=>p.question.includes('佐藤委員')&&p.answer.includes('費用の支援')));
+await el('actions').children.find(b=>b.textContent==='次の会議を調べる').onclick();
+assert.equal(calls.at(-2).searchParams.get('any'),'学校給食費 減免');
+assert(el('actions').children.some(b=>b.textContent==='次の会議を調べる'),'Other search cursors survive pagination');
+const beforeCursor=calls.length;
+await el('actions').children.find(b=>b.textContent==='次の会議を調べる').onclick();
+assert.equal(calls[beforeCursor].searchParams.get('any'),'学校給食 無償化');
+assert.equal(calls[beforeCursor].searchParams.get('startRecord'),'5');
+await el('actions').children.find(b=>b.textContent==='次の会議を調べる').onclick();
+assert.equal(calls.at(-1).searchParams.get('any'),'給食費 無料化');
+assert.equal(calls.at(-1).searchParams.get('startRecord'),'5');
+
+// Retain all paired answers behind a bounded review page. Reading the
+// already retrieved remainder must not trigger another request.
+modelReply={status:'unavailable'};
+payload=data(Array.from({length:66},(_,i)=>i%2?reply(i+1):ask(i+1)));
+await search();
+assert.equal(el('list').innerHTML.split('<article>').length-1,24);
+const beforeRemainder=calls.length;
+await el('actions').children.find(b=>b.textContent==='取得済みの次の質疑を見る').onclick();
+assert.equal(el('list').innerHTML.split('<article>').length-1,9);
+assert.match(el('content').innerHTML,/関連性は未確認/);
+assert.equal(calls.length,beforeRemainder);
+
+// An error on the first spelling must not block the other spellings.
+modelReply={status:'ready',queries:['存在しない語','学校給食 無償化','学校給食費 減免']};
+payload=route=>route==='存在しない語'?null:data([ask(1),reply(2)]);
+await search();
+assert.match(el('content').innerHTML,/一部の会議録を取得できませんでした/);
+assert.match(el('list').innerHTML,/121305254X00520240213\/2/);
 console.log('Live transcript lookup, paging, cap, gap, escaping, error and mode isolation passed.');
