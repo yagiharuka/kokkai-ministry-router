@@ -436,17 +436,19 @@ console.log('Named-policy preview, deduplicated queries, deferred wording, evide
 const housing='今あるマンションに電気自動車の充電器を付けるにはどうすればいいか';
 el('question').value=housing;
 modelReply={status:'ready',queries:['マンション 充電設備'],subject:'マンション',context:['既存の区分所有','電気自動車','充電設備','合意形成']};
-const background='政府が進めるマンションの電気自動車用の充電設備の全体的な整備方針について述べます。'.repeat(40);
+const background='電気自動車の充電器や充電設備を、マンションや集合住宅に付ける事業について審議します。'.repeat(15);
+const transitions='これまでの経緯を確認し、次の論点について説明します。'.repeat(50);
+const speechWith=(clause)=>background+transitions+clause+transitions+background;
 const lateQuestion='既存の区分所有マンションの場合、充電設備の設置に向けた合意形成が必要です。どのような支援がありますか。';
 const lateAnswer='既存の区分所有マンションの充電設備を設置するには総会の決議が必要です。合意形成を支えるために管理組合向けの手引を用意しています。';
-payload=route=>route==='マンション 充電設備'?data([{...ask(1),speech:background+lateQuestion+background},{...reply(2),speech:background+lateAnswer+background}]):noMeetings;
+payload=route=>route==='マンション 充電設備'?data([{...ask(1),speech:speechWith(lateQuestion)},{...reply(2),speech:speechWith(lateAnswer)}]):noMeetings;
 reviewReply={status:'ready',decisions:{'1':'direct'},checked:1};
 await search();
 const scopedCandidate=reviewBody.candidates[0];
 assert(scopedCandidate.question.includes(lateQuestion.split('。')[0]+'。'));
 assert(scopedCandidate.answer.includes(lateAnswer));
 assert(scopedCandidate.question.length<=520 && scopedCandidate.answer.length<=580);
-for(const [key,source] of [['question',background+lateQuestion+background],['answer',background+lateAnswer+background]]){
+for(const [key,source] of [['question',speechWith(lateQuestion)],['answer',speechWith(lateAnswer)]]){
  for(const range of scopedCandidate[key+'_ranges']){
   assert(source.includes(scopedCandidate[key].slice(...range)));
  }

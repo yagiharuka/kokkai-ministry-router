@@ -298,31 +298,34 @@ function focusExcerpt(text, terms, limit, scope){
   const conditions=scope?.conditions.filter(term=>normalized.includes(term))??[];
   const requested=scope?.requested.filter(term=>normalized.includes(term))??[];
   let scoped=0;
+  const qualified=new Set();
   if(conditions.length){
    for(const value of quote.matchAll(/[^。！？\r\n]+[。！？]?/gu)){
     const sentence=fold(value[0]);
     if(!scope.anchors.some(term=>sentence.includes(term)))continue;
-    const count=conditions.filter(term=>sentence.includes(term)).length;
-    if(!count)continue;
+    const relevant=conditions.filter(term=>sentence.includes(term));
+    if(!relevant.length)continue;
     // Prefer a complete statement and leave room for the adjacent question
     // or explanation when several windows cover the same condition.
     const complete=(value.index>0||start===0||/[。！？\r\n]/u.test(source[start-1]))&&
      (value.index+value[0].length<quote.length||/[。！？]$/u.test(value[0]));
     const contextAfter=quote.length-value.index-value[0].length>=30;
-    scoped=Math.max(scoped,18+Math.min(count,4)*6+(complete?4:0)+(contextAfter?4:0));
+    if(complete)for(const term of relevant)qualified.add(term);
+    scoped=Math.max(scoped,18+Math.min(relevant.length,4)*6+(complete?4:0)+(contextAfter?4:0));
    }
   }
   const termScore=matching.reduce((sum,term)=>sum+Math.min(term.length,8),0);
-  return {start,quote,matching,conditions,requested,termScore,score:termScore+(conditions.length?14:0)+scoped+(requested.length?16:0)};
+  return {start,quote,matching,conditions,requested,qualified,termScore,score:termScore+(conditions.length?14:0)+scoped+(requested.length?16:0)};
  });
  // Retain the best topical window even when the other window favors a
  // constraint elsewhere. Some replies only name the policy near the start.
  const first=windows.filter(window=>starts.has(window.start)).sort((a,b)=>b.termScore-a.termScore||a.start-b.start)[0];
+ const extendsScope=window=>[...window.qualified].some(term=>!first.conditions.includes(term));
  const second=windows.filter(w=>Math.abs(w.start-first.start)>=width).sort((a,b)=>{
   const added=w=>w.matching.filter(t=>!first.matching.includes(t)).length*4+w.score+
    (w.conditions.some(term=>!first.conditions.includes(term))?12:0)+
    (!first.requested.length&&w.requested.length?16:0);
-  return added(b)-added(a)||a.start-b.start;
+  return Number(extendsScope(b))-Number(extendsScope(a))||added(b)-added(a)||a.start-b.start;
  })[0];
  if(!second)return source.slice(first.start,first.start+limit);
  return [first,second].sort((a,b)=>a.start-b.start).map(w=>w.quote).join('\n[…省略…]\n');
