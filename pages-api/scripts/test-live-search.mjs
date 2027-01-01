@@ -313,7 +313,7 @@ assert.equal(calls.at(-1).searchParams.get('startRecord'),'3');
 
 // If the visible page is full, recover into the already-retrieved remainder.
 let recoverFull=false;
-payload=route=>route===firstRoute?data(Array.from({length:48},(_,i)=>i%2?reply(i+1):ask(i+1))):
+payload=route=>route===firstRoute?{...data(Array.from({length:48},(_,i)=>i%2?reply(i+1):ask(i+1))),numberOfRecords:2,nextRecordPosition:2}:
   route===lastRoute?(recoverFull?{numberOfRecords:1,meetingRecord:[recoveredMeeting]}:null):noMeetings;
 reviewReply={status:'ready',decisions:Object.fromEntries(Array.from({length:24},(_,i)=>[String(i+1),'direct'])),checked:24};
 await search();
@@ -327,6 +327,27 @@ await button('取得済みの次の質疑を見る').onclick();
 assert.match(el('list').innerHTML,/121305254X02120240213\/2/);
 assert.match(el('content').innerHTML,/関連性は未確認/);
 assert.equal(calls.length,overflowRetry+1);
+assert.doesNotMatch(el('stats').textContent,/関連性を確認した候補/,'A stored page starts with its own review status');
+const storedReviewStart=calls.length;
+reviewReply={status:'quota_exhausted'};
+await button('このページの関連性を確認').onclick();
+assert.match(el('content').innerHTML,/無料枠の上限/);
+assert.match(el('list').innerHTML,/121305254X02120240213\/2/);
+assert(button('このページの関連性を確認'),'The same page stays reviewable after a failed attempt');
+
+const storedButton=button('このページの関連性を確認');
+reviewReply=async()=>({status:'ready',decisions:{'1':'direct'},checked:1,evidence:{'1':[1,1]}});
+await Promise.all([storedButton.onclick(),storedButton.onclick()]);
+assert.deepEqual(calls.slice(storedReviewStart).map(u=>u.pathname),['/api/search-pairs','/api/search-pairs']);
+assert.equal(reviewBody.candidates.length,1);
+assert.match(el('content').innerHTML,/直接関連 1組/);
+assert.doesNotMatch(el('content').innerHTML,/関連性は未確認/);
+assert.match(el('list').innerHTML,/AIが参照した原文/);
+assert.match(el('stats').textContent,/関連性を確認した候補　1 \/ 1組/);
+assert(!button('このページの関連性を確認'));
+await button('前の結果').onclick();
+assert.match(el('content').innerHTML,/直接関連 24組/);
+assert(button('次の会議を調べる'));
 
 // With no AI search plan, retry only the failed fallback wording as well.
 modelReply={status:'unavailable'};
@@ -409,3 +430,25 @@ waitForPlan=null;
 
 console.log('Live transcript lookup, paging, cap, gap, escaping, error and mode isolation passed.');
 console.log('Named-policy preview, deduplicated queries, deferred wording, evidence and parallel cancellation passed.');
+
+// Topic words occur several times in the opening and middle. Save the actual
+// condition and the answer's response even when these only occur late.
+const housing='今あるマンションに電気自動車の充電器を付けるにはどうすればいいか';
+el('question').value=housing;
+modelReply={status:'ready',queries:['マンション 充電設備'],subject:'マンション',context:['既存の区分所有','電気自動車','充電設備','合意形成']};
+const background='政府が進めるマンションの電気自動車用の充電設備の全体的な整備方針について述べます。'.repeat(40);
+const lateQuestion='既存の区分所有マンションの場合、充電設備の設置に向けた合意形成が必要です。どのような支援がありますか。';
+const lateAnswer='既存の区分所有マンションの充電設備を設置するには総会の決議が必要です。合意形成を支えるために管理組合向けの手引を用意しています。';
+payload=route=>route==='マンション 充電設備'?data([{...ask(1),speech:background+lateQuestion+background},{...reply(2),speech:background+lateAnswer+background}]):noMeetings;
+reviewReply={status:'ready',decisions:{'1':'direct'},checked:1};
+await search();
+const scopedCandidate=reviewBody.candidates[0];
+assert(scopedCandidate.question.includes(lateQuestion.split('。')[0]+'。'));
+assert(scopedCandidate.answer.includes(lateAnswer));
+assert(scopedCandidate.question.length<=520 && scopedCandidate.answer.length<=580);
+for(const [key,source] of [['question',background+lateQuestion+background],['answer',background+lateAnswer+background]]){
+ for(const range of scopedCandidate[key+'_ranges']){
+  assert(source.includes(scopedCandidate[key].slice(...range)));
+ }
+}
+console.log('Stored-page review retries, known cursors and scope-bearing excerpts passed.');

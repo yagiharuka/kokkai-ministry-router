@@ -20,6 +20,16 @@ const env = {
     assert.equal(payload.response_format.type,'json_object');
     if (mode === 'error') throw Error('transient');
     if (mode === 'quota') throw Error('daily neuron quota exceeded');
+    if (mode === 'shared') {
+      assert.deepEqual(input.question_pool, [[longQuestion]]);
+      assert(!Object.hasOwn(input.candidates[0], 'question'));
+      assert.deepEqual(input.candidates.map(row=>row.question_ref??row.question), [1,1,['授業料免除について伺います。']]);
+      assert.notEqual(input.candidates[0].answer[0],input.candidates[1].answer[0]);
+      assert.match(payload.messages[0].content,/question_ref .*質問番号/);
+      assert.match(payload.messages[0].content,/"evidence"/);
+      assert.equal(payload.messages[1].content.split(longQuestion).length,2);
+      return { response: { decisions: {'1':'direct','2':'related','3':'reject'}, evidence: {'1':[1,1],'2':[1,1],'3':[1,1]} } };
+    }
     if (mode === 'passages') {
       assert.deepEqual(input.candidates[0].question, ['奨学金の所得連動返還について伺います。']);
       assert.deepEqual(input.candidates[0].answer, ['所得に連動して毎月の返還額が変わります。']);
@@ -68,9 +78,19 @@ mode='passages';
 assert.deepEqual(await (await worker.fetch(review(optedIn),env)).json(),
   {status:'ready',decisions:{'1':'direct','2':'related','3':'reject','4':'direct'},evidence:{'1':[1,1]},checked:4});
 assert.equal(modelCalls,4);
+const longQuestion='卒業して貸与型奨学金を返済している人の負担軽減と制度の見直しについて質問します。'.repeat(7);
+const sharedRows=[
+  withRanges({...candidates[0],question:longQuestion}),
+  withRanges({id:'2',question:longQuestion,answer:'低所得者には返還を猶予する仕組みがあります。'}),
+  withRanges({...candidates[1],id:'3'}),
+];
+mode='shared';
+assert.deepEqual(await (await worker.fetch(review(sharedRows),env)).json(),
+  {status:'ready',decisions:{'1':'direct','2':'related','3':'reject'},evidence:{'1':[1,1],'2':[1,1]},checked:3});
+assert.equal(modelCalls,5);
 mode='quota';
 assert.deepEqual(await (await worker.fetch(post(question),env)).json(),{status:'quota_exhausted'});
 assert.deepEqual(await (await worker.fetch(post(question),env)).json(),{status:'quota_exhausted'});
 assert.deepEqual(await (await worker.fetch(review(candidates),env)).json(),{status:'quota_exhausted'});
-assert.equal(modelCalls,5);
+assert.equal(modelCalls,6);
 console.log('Search plan endpoint, single model attempt, CORS and repeat quota stop passed.');

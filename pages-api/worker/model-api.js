@@ -386,7 +386,7 @@ export default {
       const ready = semanticConfiguration(env).ready, paused = ready && await knownQuotaPause(env);
       return withCors(Response.json({ routing_version: publicRoutingVersion, assessment_method: 'semantic',
         model_provider: 'cloudflare', model_ready: ready, can_analyze: Boolean(ready && !paused),
-        search_plan_version: 11,
+        search_plan_version: 12,
         ...(paused ? { assessment_error: 'quota_exhausted', quota_reset_at: new Date(paused).toISOString() } : {}),
         paid_fallback: false }, { headers: { 'cache-control': 'no-store' } }));
     }
