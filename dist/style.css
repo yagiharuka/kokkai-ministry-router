@@ -179,3 +179,12 @@ header span{font-size:12px}
 #length{float:none;display:block;text-align:right;margin-bottom:0}
 .sub{margin-top:6px}
 }
+
+.pair-evidence,.evidence-note{margin:14px clamp(15px,4vw,24px) 0}
+.pair-evidence{padding:10px 14px;background:#edf6f4;border:1px solid #c9e1da;border-radius:8px;color:#154d48}
+.pair-evidence>summary{font-weight:600;list-style:none}
+.pair-evidence>summary::before{content:"＋";margin-right:6px}
+.pair-evidence[open]>summary::before{content:"−"}
+.evidence-quote{margin-top:12px;overflow-wrap:anywhere}
+.evidence-quote blockquote{margin:3px 0 0;padding-left:12px;border-left:3px solid #83b6a8;white-space:pre-wrap;color:#203d43}
+.evidence-note{color:#557080;font-size:14px}

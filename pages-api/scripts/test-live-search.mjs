@@ -23,7 +23,7 @@ for(const [,id,attrs] of html.matchAll(/ id="([^"]+)"([^>]*)>/g)){
 elements.set('list',element());
 const el=id=>elements.get(id);
 const calls=[];
-let payload,now=0,reviewBody,reviewReply,modelReply={status:'unavailable'};
+let payload,now=0,reviewBody,reviewReply,modelReply={status:'unavailable'},waitForPlan;
 const sandbox=vm.createContext({
   document:{getElementById:el,createElement:()=>element()},
   Intl,AbortController,setTimeout,clearTimeout,URLSearchParams,
@@ -33,6 +33,7 @@ const sandbox=vm.createContext({
     if (new URL(url).pathname==='/api/search-plan') {
       assert.equal(options.method,'POST');
       assert.equal(options.body,elements.get('question').value);
+      if(waitForPlan)await waitForPlan;
       return {ok:modelReply.status==='ready',json:async()=>modelReply};
     }
     if(new URL(url).pathname==='/api/search-pairs'){
@@ -341,4 +342,70 @@ const fallbackRetry=calls.length;
 await el('retry').onclick();
 assert.deepEqual(calls.slice(fallbackRetry).map(u=>[u.pathname,u.searchParams.get('any')]),[['/api/meeting',fallbackWording]]);
 assert.match(el('list').innerHTML,/121305254X02020240213\/2/);
+// A named policy can show a real pair while the planning request is pending.
+const named='バイドール制度';
+const questionText='バイドール制度について伺います。'+
+  '知的財産を事業化につなげる際に、大学と民間の協力が大切だと考えます。'.repeat(5)+'<条件>大学への支援についてお聞きします。';
+const answerText='バイドール制度の利用を進めています。';
+el('question').value=named+'について教えてください';
+modelReply={status:'ready',queries:[named+' 活用','バイ・ドール制度',named+' 評価'],subject:named};
+payload=route=>route===named?data([{...ask(1),speech:questionText},{...reply(2),speech:answerText}]):noMeetings;
+reviewReply=()=>({status:'ready',decisions:{'1':'direct'},checked:1,evidence:{'1':[1,1]}});
+let releasePlan;
+waitForPlan=new Promise(resolve=>{releasePlan=resolve});
+const firstParallel=calls.length;
+const pendingSearch=search();
+await new Promise(resolve=>setImmediate(resolve));
+assert.deepEqual(calls.slice(firstParallel).map(u=>u.pathname),['/api/search-plan','/api/meeting']);
+assert.match(el('list').innerHTML,/121305254X00520240213\/2/);
+assert.match(el('content').innerHTML,/関連性は確認中/);
+assert.doesNotMatch(el('list').innerHTML,/AIが参照した原文/);
+releasePlan();
+waitForPlan=null;
+await pendingSearch;
+assert.equal(calls.slice(firstParallel).filter(u=>u.pathname==='/api/meeting').length,3);
+assert.equal(calls.slice(firstParallel).filter(u=>u.searchParams.get('any')===named||u.searchParams.get('any')==='バイ・ドール制度').length,1);
+const firstPassage=reviewBody.candidates[0].question.slice(...reviewBody.candidates[0].question_ranges[0]);
+assert(questionText.includes(firstPassage));
+assert.match(el('list').innerHTML,/AIが参照した原文/);
+assert.match(el('list').innerHTML,/<blockquote>バイドール制度の利用を進めています。<\/blockquote>/);
+assert.match(el('list').innerHTML,/直接関連/);
+
+// Different wording consumes one of the three slots. The unused wording
+// stays reachable through the recorded continuation.
+modelReply={status:'ready',queries:[named+' 活用',named+' 知的財産',named+' 評価'],subject:named};
+reviewReply={status:'ready',decisions:{'1':'related'},checked:1,evidence:{'1':[0,9]}};
+const distinctStart=calls.length;
+await search();
+assert.equal(calls.slice(distinctStart).filter(u=>u.pathname==='/api/meeting').length,3);
+assert.match(el('list').innerHTML,/参考/);
+assert.doesNotMatch(el('list').innerHTML,/AIが参照した原文/);
+await button('次の会議を調べる').onclick();
+assert.equal(calls.at(-1).searchParams.get('any'),named+' 評価');
+
+// Both sides of the initial search can be cancelled using their own signal.
+el('question').value=named+'について教えてください';
+modelReply={status:'unavailable'};
+waitForPlan=new Promise(resolve=>{releasePlan=resolve});
+let cancelledSignal;
+payload=()=>null;
+const initialFetch=sandbox.fetch;
+sandbox.fetch=(url,options)=>{
+ if(new URL(url).pathname==='/api/search-plan'){
+  options.signal.addEventListener('abort',releasePlan,{once:true});
+  return initialFetch(url,options);
+ }
+ cancelledSignal=options.signal;
+ return new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(Error('aborted')),{once:true}));
+};
+const cancelled=search();
+el('cancel').onclick();
+await cancelled;
+assert(cancelledSignal.aborted);
+assert.match(el('live-status').textContent,/検索を中止/);
+assert(!el('go').disabled);
+sandbox.fetch=initialFetch;
+waitForPlan=null;
+
 console.log('Live transcript lookup, paging, cap, gap, escaping, error and mode isolation passed.');
+console.log('Named-policy preview, deduplicated queries, deferred wording, evidence and parallel cancellation passed.');
