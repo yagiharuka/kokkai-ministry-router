@@ -267,11 +267,11 @@ function candidatePage(pool,offset=0){
 
 // Select up to two bounded, verbatim windows from each speaker. A second
 // window can retain the reply opening or show the distinct qualifying phrase.
-function focusExcerpt(text, terms, limit){
+function focusExcerpt(text, terms, limit, scope){
  const source=text.trim();
  if(source.length<=limit)return source;
  const features=[...new Set(terms.map(fold).filter(t=>t.length>=2))];
- const width=Math.floor((limit-13)/2), starts=new Set([0,Math.max(0,source.length-width)]);
+ const width=Math.floor((limit-13)/2), starts=new Set([0,Math.max(0,source.length-width)]), scopeStarts=new Set();
  // Capture locations in the original text. NFKC and whitespace folding
  // can change character offsets, especially in long multi-topic speeches.
  for(const term of features){
@@ -285,14 +285,43 @@ function focusExcerpt(text, terms, limit){
  for(const line of source.matchAll(/[^。！？\r\n]+/gu)){
   const normalizedLine=fold(line[0]);
   if(features.some(term=>normalizedLine.includes(term)))starts.add(line.index);
+  if(scope?.conditions.some(term=>normalizedLine.includes(term))){
+   scopeStarts.add(Math.min(source.length-width,line.index));
+   // Try the whole sentence from either edge so a late condition can
+   // survive a long speech and still keep the words around it.
+   scopeStarts.add(Math.max(0,line.index+line[0].length+1-width));
+  }
  }
- const windows=[...starts].map(start=>{
-  const quote=source.slice(start,start+width), matching=features.filter(t=>fold(quote).includes(t));
-  return {start,quote,matching,score:matching.reduce((sum,t)=>sum+Math.min(t.length,8),0)};
- }).sort((a,b)=>b.score-a.score||a.start-b.start);
- const first=windows[0];
+ const windows=[...new Set([...starts,...scopeStarts])].map(start=>{
+  const quote=source.slice(start,start+width), normalized=fold(quote);
+  const matching=features.filter(term=>normalized.includes(term));
+  const conditions=scope?.conditions.filter(term=>normalized.includes(term))??[];
+  const requested=scope?.requested.filter(term=>normalized.includes(term))??[];
+  let scoped=0;
+  if(conditions.length){
+   for(const value of quote.matchAll(/[^。！？\r\n]+[。！？]?/gu)){
+    const sentence=fold(value[0]);
+    if(!scope.anchors.some(term=>sentence.includes(term)))continue;
+    const count=conditions.filter(term=>sentence.includes(term)).length;
+    if(!count)continue;
+    // Prefer a complete statement and leave room for the adjacent question
+    // or explanation when several windows cover the same condition.
+    const complete=(value.index>0||start===0||/[。！？\r\n]/u.test(source[start-1]))&&
+     (value.index+value[0].length<quote.length||/[。！？]$/u.test(value[0]));
+    const contextAfter=quote.length-value.index-value[0].length>=30;
+    scoped=Math.max(scoped,18+Math.min(count,4)*6+(complete?4:0)+(contextAfter?4:0));
+   }
+  }
+  const termScore=matching.reduce((sum,term)=>sum+Math.min(term.length,8),0);
+  return {start,quote,matching,conditions,requested,termScore,score:termScore+(conditions.length?14:0)+scoped+(requested.length?16:0)};
+ });
+ // Retain the best topical window even when the other window favors a
+ // constraint elsewhere. Some replies only name the policy near the start.
+ const first=windows.filter(window=>starts.has(window.start)).sort((a,b)=>b.termScore-a.termScore||a.start-b.start)[0];
  const second=windows.filter(w=>Math.abs(w.start-first.start)>=width).sort((a,b)=>{
-  const added=w=>w.matching.filter(t=>!first.matching.includes(t)).length*4+w.score;
+  const added=w=>w.matching.filter(t=>!first.matching.includes(t)).length*4+w.score+
+   (w.conditions.some(term=>!first.conditions.includes(term))?12:0)+
+   (!first.requested.length&&w.requested.length?16:0);
   return added(b)-added(a)||a.start-b.start;
  })[0];
  if(!second)return source.slice(first.start,first.start+limit);
@@ -418,11 +447,26 @@ async function chooseSearchRoutes(state, op) {
   op.planController = null;
  }
 }
+const genericScope=/^(?:制度|事業|計画|法律|条例|基準|対象|方法|理由|調整|合わせ|合わせる|変える)$/u;
+function reviewScope(route, state, originalTerms){
+ const [topic,...constraints]=route.split(' ');
+ const anchors=[...new Set([topic,state.subject].map(fold))].filter(term=>term.length>=2);
+ const distinct=term=>!anchors.some(anchor=>anchor.includes(term));
+ const conditions=[...new Set([...constraints,...(state.context??[]),...originalTerms].map(fold))]
+  .filter(term=>term.length>=2&&/[\p{Script=Han}\p{Script=Katakana}A-Za-z0-9]/u.test(term)&&
+   !filler.has(term)&&!skipWord.test(term)&&!genericScope.test(term)&&distinct(term));
+ const actions=synonyms.slice(0,9).filter(group=>group.some(term=>state.q.includes(term))).flat().map(fold);
+ const requested=[...new Set([...originalTerms.map(fold).filter(term=>conditions.includes(term)),...actions.filter(distinct)])];
+ return {anchors,conditions,requested};
+}
 async function reviewShortlist(page, state, op) {
  if(!page.pairs.length)return page;
+ const originalTerms=makePlan(state.q).groups.map(group=>group.text);
  const candidates=page.pairs.map(([q,a],i)=>{
-  const terms=[...page.sources[a].split(' '),...(state.context??[]),...state.terms];
-  const question=focusExcerpt(page.book[q][6],terms,520),answer=focusExcerpt(page.book[a][6],terms,580);
+  const route=page.sources[a];
+  const terms=[...route.split(' '),...(state.context??[]),...state.terms];
+  const scope=reviewScope(route,state,originalTerms);
+  const question=focusExcerpt(page.book[q][6],terms,520,scope),answer=focusExcerpt(page.book[a][6],terms,580,scope);
   return {id:String(i+1),question,answer,question_ranges:passageRanges(question),answer_ranges:passageRanges(answer)};
  });
  const control=op.ctl=new AbortController();
@@ -451,9 +495,9 @@ async function reviewShortlist(page, state, op) {
     if(questionQuote&&answerQuote)evidence[answer]={question:questionQuote,answer:answerQuote};
    }
   }
-  return {...page,judgments,excerpts,evidence,direct:groups.direct.length,related:groups.related.length,uncertain:groups.uncertain.length,
+  return {...page,notice:'',judgments,excerpts,evidence,direct:groups.direct.length,related:groups.related.length,uncertain:groups.uncertain.length,
    pairs:[...groups.direct,...groups.related,...groups.uncertain],retrievedPairs:page.pairs,
-   info:page.info+'\n関連性を確認した候補　'+Math.min(candidates.length,Number(data.checked)||0)+' / '+candidates.length+'組'};
+   reviewInfo:'関連性を確認した候補　'+Math.min(candidates.length,Number(data.checked)||0)+' / '+candidates.length+'組'};
  }catch{
   return unreviewed('関連性の確認を完了できませんでした。');
  }finally{clearTimeout(timer);op.ctl=null}
@@ -538,7 +582,7 @@ async function getBatch(source,op){
 function paintResult(r){
  book=r.book;
  render(r);
- $('stats').textContent=[r.info,
+ $('stats').textContent=[r.info,r.reviewInfo,
   ...(r.failedSources??[]).map(source=>'「'+sourceLabel(source)+'」の取得に失敗しました。'),
   '取得した会議（累計・重複除く） '+r.seenMeetings.length+'件 ／ 今回の質疑 '+r.pool.length+'組',
  ].filter(Boolean).join('\n');
@@ -593,20 +637,42 @@ function repaint(){
    repaint();
   });
  }
+ if(r.stored&&r.pairs.length&&!r.judgments)add('このページの関連性を確認',()=>reviewStoredPage(state,r));
  if(r.nextOffset)add('取得済みの次の質疑を見る',()=>{
   if(active)return;
   const {q,route,terms,info,frontier,seenMeetings,seenAnswers}=r;
-  showResult(state,{...candidatePage(r.pool,r.nextOffset),q,route,terms,info,frontier,seenMeetings,seenAnswers,
+  showResult(state,{...candidatePage(r.pool,r.nextOffset),q,route,terms,info,frontier,seenMeetings,seenAnswers,stored:true,
    notice:'取得済みの続きです。関連性は未確認です。'});
  });
  if(r.frontier.length)add('次の会議を調べる',()=>run(state,r.frontier[0],{continuation:r}));
  for(const route of state.routes)if(route!==r.route)add('「'+route+'」で探す',()=>run(state,{route,start:1}), 'route-actions');
  $('revise').hidden=false;$('exact').value=r.route;
 }
-async function run(state,source,{automatic=false,continuation=null,retryOf=null}={}){
- if(active)return;
+function startOperation(){
+ if(active)return null;
  const op=active={stopped:false};
- $('go').disabled=true;$('cancel').hidden=false;
+ $('go').disabled=true;
+ $('cancel').hidden=false;
+ return op;
+}
+function endOperation(){
+ $('go').disabled=false;
+ $('cancel').hidden=true;
+ active=null;
+}
+async function reviewStoredPage(state,page){
+ if(state.current!==page)return;
+ const op=startOperation();
+ if(!op)return;
+ try{
+  const result=await reviewShortlist(page,state,op);
+  if(op.stopped)tell('関連性の確認を中止しました。');
+  else showResult(state,result,{replace:true});
+ }finally{endOperation()}
+}
+async function run(state,source,{automatic=false,continuation=null,retryOf=null}={}){
+ const op=startOperation();
+ if(!op)return;
  $('retry').hidden=true;
  const chunks=[],pages=[],failed=[],sidelined=[];
  const prior=retryOf??continuation;
@@ -698,9 +764,7 @@ async function run(state,source,{automatic=false,continuation=null,retryOf=null}
   tell(op.stopped?'検索を中止しました。':e.name==='AbortError'?'応答に時間がかかっています。少し待って再検索してください。':e instanceof TypeError||e instanceof SyntaxError?'国会図書館に接続できませんでした。通信環境を確認して再検索してください。':e.message);
   $('retry').hidden=op.stopped&&!retryOf;
   $('retry').onclick=()=>run(state,source,{automatic,continuation,retryOf});
- }finally{
-  $('go').disabled=false;$('cancel').hidden=true;active=null;
- }
+ }finally{endOperation()}
 }
 $('cancel').onclick=()=>{if(active){active.stopped=true;active.ctl?.abort();active.planController?.abort()}};
 $('search').onsubmit=e=>{
