@@ -304,9 +304,10 @@ function turn(k,ans,terms,route,excerpt){
 function render(r){
  const pairs=r.showRetrieved?r.retrievedPairs:r.pairs;
  const headline=r.showRetrieved?'取得した質疑　'+pairs.length+'組':r.judgments
-  ?'直接関連 '+r.direct+'組 ／ 参考 '+r.related+'組'+(r.uncertain?' ／ 保留 '+r.uncertain+'組':'')
+  ?'直接関連 '+r.direct+'組 ／ 参考 '+r.related+'組'+(r.uncertain?' ／ 保留 '+r.uncertain+'組':'')+(r.unreviewed?.length?' ／ 未確認 '+r.unreviewed.length+'組':'')
   :'質疑の候補　'+pairs.length+'組';
- const resultNotice=[r.notice,r.showRetrieved?'AIで除外した候補も含みます。':''].filter(Boolean).join(' ');
+ const resultNotice=[r.notice,r.failedSources?.length?'一部の会議録を取得できませんでした。':'',
+  r.retryNotice,r.showRetrieved?'AIで除外した候補も含みます。':''].filter(Boolean).join(' ');
  const notice=resultNotice?'<p class="result-note">'+esc(resultNotice)+'</p>':'';
  $('content').innerHTML='<div class="tools"><h2>'+headline+'</h2></div><div class="sub">'+esc(r.q)+'</div>'+notice+'<div id="list"></div>';
  const terms=highlightTerms(r);
@@ -315,7 +316,8 @@ function render(r){
    const s=book[a],d=a.split('/')[0].slice(-8);
    const open=visible++===0;
    const sourceRoute=r.sources?.[a]??r.route;
-   const label={direct:'直接関連',related:'参考',uncertain:'判断保留'}[r.judgments?.[a]]??(r.showRetrieved?'AIで除外':'');
+   const label={direct:'直接関連',related:'参考',uncertain:'判断保留'}[r.judgments?.[a]]??
+    (r.unreviewed?.includes(a)?'関連性未確認':r.showRetrieved?'AIで除外':'');
    return '<article><details '+(open?'open':'')+'><summary><div class="meta"><span>'+d.slice(0,4)+'年'+Number(d.slice(4,6))+'月'+Number(d.slice(-2))+'日</span><span>'+esc(s[0])+' '+esc(s[1])+'</span>'+(label?'<span>'+label+'</span>':'')+'</div><div class="people"><strong>'+esc(book[q][2])+' の質問</strong><span>／</span><strong>'+esc(s[2])+' の答弁</strong><small>'+esc(s[3])+'</small></div></summary>'+turn(q,false,terms,sourceRoute,r.excerpts?.[a]?.question)+turn(a,true,terms,sourceRoute,r.excerpts?.[a]?.answer)+'</details></article>'
   }).join('')||'<div class="empty">'+(r.judgments?'取得した質疑に、この質問に関連すると確認できたものはありませんでした。':'今回確認した範囲では質疑の組を特定できませんでした。')+'検索語や会議の続きもお試しください。</div>';
   for(const b of $('list').querySelectorAll('[data-more]')){
@@ -485,21 +487,48 @@ async function getBatch(source,op){
 function paintResult(r){
  book=r.book;
  render(r);
- $('stats').textContent=r.info;
+ $('stats').textContent=[r.info,
+  ...(r.failedSources??[]).map(source=>'「'+sourceLabel(source)+'」の取得に失敗しました。'),
+  '取得した会議（累計・重複除く） '+r.seenMeetings.length+'件 ／ 今回の質疑 '+r.pool.length+'組',
+ ].filter(Boolean).join('\n');
  $('matched-terms').textContent=r.terms.length?'関連語　'+r.terms.join(' ／ '):'';
  $('matched-terms').hidden=!r.terms.length;
  $('live-results').hidden=false;
 }
-function showResult(state,page){
- if(state.current){state.back.push(state.current);if(state.back.length>6)state.back.shift()}
+function showResult(state,page,{replace=false}={}){
+ if(!replace&&state.current){state.back.push(state.current);if(state.back.length>6)state.back.shift()}
  state.current=page;
  session=state;
  tell('');
  repaint();
 }
+function mergeRetriedPage(previous,recovered){
+ const count=recovered.pool.length;
+ const available=previous.nextOffset?0:candidateLimit-(previous.retrievedPairs??previous.pairs).length;
+ const added=candidatePage(recovered.pool.slice(0,available));
+ // Keep the order and decisions of the existing page. Candidates that
+ // don't fit here stay in the already-retrieved continuation.
+ const pool=[...previous.pool,...recovered.pool];
+ const offset=previous.pool.length+added.pairs.length;
+ return {
+  ...previous,pool,nextOffset:previous.nextOffset||(offset<pool.length?offset:0),
+  pairs:[...previous.pairs,...added.pairs],book:{...previous.book,...added.book},sources:{...previous.sources,...added.sources},
+  retrievedPairs:previous.retrievedPairs?[...previous.retrievedPairs,...added.pairs]:undefined,
+  unreviewed:[...(previous.unreviewed??[]),...added.pairs.map(([,answer])=>answer)],
+  terms:[...new Set([...previous.terms,...recovered.terms])],
+  info:[previous.info,recovered.info].filter(Boolean).join('\n'),
+  frontier:recovered.frontier,seenMeetings:recovered.seenMeetings,seenAnswers:recovered.seenAnswers,
+  failedSources:previous.failedSources.slice(1),
+  retryNotice:count?'再試行で質疑を'+count+'組追加しました。追加分は関連性未確認です。':
+   '再試行を完了しました。追加の質疑は0組です。',
+ };
+}
 function repaint(){
  const state=session,r=state.current;
  paintResult(r);
+ const failedSource=r.failedSources?.[0];
+ $('retry').hidden=!failedSource;
+ $('retry').onclick=failedSource?()=>run(state,failedSource,{retryOf:r}):null;
  $('actions').replaceChildren();
  $('route-actions').replaceChildren();
  function add(label,fun,section='actions'){
@@ -519,28 +548,31 @@ function repaint(){
   showResult(state,{...candidatePage(r.pool,r.nextOffset),q,route,terms,info,frontier,seenMeetings,seenAnswers,
    notice:'取得済みの続きです。関連性は未確認です。'});
  });
- if(r.frontier.length)add('次の会議を調べる',()=>run(state,r.frontier[0],false,r));
+ if(r.frontier.length)add('次の会議を調べる',()=>run(state,r.frontier[0],{continuation:r}));
  for(const route of state.routes)if(route!==r.route)add('「'+route+'」で探す',()=>run(state,{route,start:1}), 'route-actions');
  $('revise').hidden=false;$('exact').value=r.route;
 }
-async function run(state,source,automatic=false,continuation=null){
+async function run(state,source,{automatic=false,continuation=null,retryOf=null}={}){
  if(active)return;
  const op=active={stopped:false};
  $('go').disabled=true;$('cancel').hidden=false;
  $('retry').hidden=true;
  const chunks=[],pages=[],failed=[],sidelined=[];
- const seenMeetings=new Set(continuation?.seenMeetings||[]);
- const earlierAnswers=new Set(continuation?.seenAnswers||[]);
+ const prior=retryOf??continuation;
+ const seenMeetings=new Set(prior?.seenMeetings??[]);
+ const earlierAnswers=new Set(prior?.seenAnswers??[]);
  let previewed=false;
  const resultPage=()=>{
   const nextSources=pages.filter(page=>page.next).map(page=>({...page.source,start:page.next}));
-  const frontier=[...(continuation?.frontier.slice(1)||[]),...sidelined,...nextSources];
+  const frontier=[...(retryOf?.frontier??continuation?.frontier.slice(1)??[]),...sidelined];
+  for(const next of nextSources){
+   if(!frontier.some(pending=>sameSource(pending,next)&&pending.start===next.start))frontier.push(next);
+  }
   const results=candidatePage(rankPool(chunks).filter(({row})=>!earlierAnswers.has(row.a)));
-  const info=[...pages.map(p=>p.info),...failed.map(x=>'「'+sourceLabel(x.source)+'」の取得に失敗しました。')];
-  info.push('取得した会議（累計・重複除く） '+seenMeetings.size+'件 ／ 今回の質疑 '+results.pool.length+'組');
   return {...results,q:state.q,route:pages[0].source.route,
    terms:[...new Set([...state.terms,...pages.flatMap(p=>p.source.route.split(' '))])],
-   frontier,seenMeetings:[...seenMeetings],seenAnswers:[...earlierAnswers,...results.pool.map(({row})=>row.a)],info:info.join('\n')};
+   frontier,failedSources:failed.map(({source})=>source),seenMeetings:[...seenMeetings],
+   seenAnswers:[...earlierAnswers,...results.pool.map(({row})=>row.a)],info:pages.map(p=>p.info).join('\n')};
  };
  try{
   if(automatic){
@@ -556,7 +588,7 @@ async function run(state,source,automatic=false,continuation=null){
    if(source!==attempt)sidelined.push(attempt);
    let data;
    try{data=await getBatch(source,op);}catch(error){
-    if(op.stopped||!planned)throw error;
+    if(op.stopped||!automatic)throw error;
     failed.push({source,error});
     continue;
    }
@@ -565,14 +597,14 @@ async function run(state,source,automatic=false,continuation=null){
    // A different wording can locate a new exchange in a known meeting.
    // Exclude earlier answer IDs after pairing, so that exchange still gets a seat.
    const terms=[...new Set([...source.route.split(' '),...state.terms])];
-   const chunk=extract(data,source.route,terms,Boolean(planned||continuation&&state.aiRoutes));
+   const chunk=extract(data,source.route,terms,Boolean(planned||prior&&state.aiRoutes));
    chunks.push(chunk);
    for(const m of meetings)seenMeetings.add(m.issueID);
    const next=Number(data.nextRecordPosition)||source.start+meetings.length;
    const info='「'+sourceLabel(source)+'」に該当する会議　'+nfmt(total)+'件'+
     (meetings.length?'　｜　'+nfmt(source.start)+'〜'+nfmt(source.start+meetings.length-1)+'件目を確認':'');
    pages.push({source,meetings,next:meetings.length&&next>source.start&&next<=total?next:0,info});
-   if(!previewed&&chunk.out.length&&state.aiRoutes){
+   if(!retryOf&&!previewed&&chunk.out.length&&state.aiRoutes){
     paintResult({...resultPage(),notice:'取得できた質疑を表示しています。関連性は確認中です。'});
     $('actions').replaceChildren();
     $('route-actions').replaceChildren();
@@ -583,18 +615,20 @@ async function run(state,source,automatic=false,continuation=null){
   }
   if(!pages.length)throw failed[0]?.error??Error('会議録を取得できませんでした。');
   const page=resultPage();
+  if(retryOf){
+   showResult(state,mergeRetriedPage(retryOf,page),{replace:true});
+   return;
+  }
   const result=state.aiRoutes?await reviewShortlist(page,state,op):{...page,notice:state.notice};
   if(op.stopped)throw Error('中止しました。');
-  if(failed.length){
-   showResult(state,{...result,notice:[result.notice,'一部の会議録を取得できませんでした。取得できた範囲の結果です。'].filter(Boolean).join(' ')});
-   $('retry').hidden=false;$('retry').onclick=()=>run(state,failed[0].source);
-  }else showResult(state,result);
+  showResult(state,result);
  }catch(e){
-  if(pages.length&&(!op.stopped||previewed)){
+  if(!retryOf&&pages.length&&(!op.stopped||previewed)){
    showResult(state,{...resultPage(),notice:'途中までに取得した候補です。関連性は未確認です。'});
   }
   tell(op.stopped?'検索を中止しました。':e.name==='AbortError'?'応答に時間がかかっています。少し待って再検索してください。':e instanceof TypeError||e instanceof SyntaxError?'国会図書館に接続できませんでした。通信環境を確認して再検索してください。':e.message);
-  $('retry').hidden=op.stopped;$('retry').onclick=()=>automatic?run(state,source,true):run(state,source,false,continuation);
+  $('retry').hidden=op.stopped&&!retryOf;
+  $('retry').onclick=()=>run(state,source,{automatic,continuation,retryOf});
  }finally{
   $('go').disabled=false;$('cancel').hidden=true;active=null;
  }
@@ -609,7 +643,7 @@ $('search').onsubmit=e=>{
  $('plan-note').textContent='';$('live-results').hidden=true;$('stats').textContent='';$('matched-terms').hidden=true;
  $('actions').replaceChildren();$('route-actions').replaceChildren();$('content').replaceChildren();$('revise').hidden=true;
  $('search-details').open=false;
- return run({q,terms,routes,back:[]},{route:routes[0],start:1},true);
+ return run({q,terms,routes,back:[]},{route:routes[0],start:1},{automatic:true});
 };
 $('revise').onsubmit=e=>{
  e.preventDefault();const route=normalize($('exact').value);

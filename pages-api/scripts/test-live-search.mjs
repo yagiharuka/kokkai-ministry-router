@@ -256,4 +256,89 @@ payload=route=>route==='存在しない語'?null:data([ask(1),reply(2)]);
 await search();
 assert.match(el('content').innerHTML,/一部の会議録を取得できませんでした/);
 assert.match(el('list').innerHTML,/121305254X00520240213\/2/);
+// A retry keeps the results and cursors of the successful searches. It
+// requests only the failed page and appends new source pairs without AI.
+const firstRoute='学校給食 無償化',secondRoute='給食費 無料化',lastRoute='学校給食費 減免';
+modelReply={status:'ready',queries:[firstRoute,secondRoute,lastRoute]};
+const firstMeeting=makeMeeting(20,[ask(1),reply(2)],'文部科学委員会');
+const recoveredMeeting=makeMeeting(21,payloadThird,'文部科学委員会');
+const noMeetings={numberOfRecords:0};
+let recoverSecond=false,recoverLast=false;
+payload=(route,url)=>{
+  if(url.searchParams.get('startRecord')!=='1')return noMeetings;
+  if(route===firstRoute)return {numberOfRecords:10,nextRecordPosition:2,meetingRecord:[firstMeeting]};
+  if(route===secondRoute)return recoverSecond?
+    {numberOfRecords:10,nextRecordPosition:3,meetingRecord:[firstMeeting,recoveredMeeting]}:null;
+  return recoverLast?{numberOfRecords:1,meetingRecord:[firstMeeting]}:null;
+};
+const button=name=>el('actions').children.find(b=>b.textContent===name);
+reviewReply={status:'ready',decisions:{'1':'direct'},checked:1};
+await search();
+assert(button('次の会議を調べる'));
+assert.match(el('list').innerHTML,/121305254X02020240213\/2/);
+const failedRetry=calls.length;
+await el('retry').onclick();
+assert.deepEqual(calls.slice(failedRetry).map(u=>[u.pathname,u.searchParams.get('any')]),[['/api/meeting',secondRoute]]);
+assert(!el('retry').hidden);
+assert(button('次の会議を調べる'));
+assert.match(el('list').innerHTML,/121305254X02020240213\/2/);
+
+recoverSecond=true;
+const successfulRetry=calls.length;
+await el('retry').onclick();
+assert.deepEqual(calls.slice(successfulRetry).map(u=>[u.pathname,u.searchParams.get('any')]),[['/api/meeting',secondRoute]]);
+assert(button('次の会議を調べる'));
+assert(!el('retry').hidden,'The remaining failure can still be retried');
+assert.match(el('content').innerHTML,/直接関連 1組.*未確認 1組/);
+assert.match(el('list').innerHTML,/121305254X02020240213\/2/);
+assert.match(el('list').innerHTML,/121305254X02120240213\/2/);
+assert.match(el('list').innerHTML,/関連性未確認/);
+assert.equal(el('list').innerHTML.split('<article>').length-1,2);
+
+recoverLast=true;
+const lastRetry=calls.length;
+await el('retry').onclick();
+assert.deepEqual(calls.slice(lastRetry).map(u=>[u.pathname,u.searchParams.get('any')]),[['/api/meeting',lastRoute]]);
+assert(el('retry').hidden);
+assert(button('次の会議を調べる'));
+assert.equal(el('list').innerHTML.split('<article>').length-1,2,'Duplicate answer stays a single card');
+assert.doesNotMatch(el('stats').textContent,/取得に失敗/);
+await button('次の会議を調べる').onclick();
+assert.equal(calls.at(-1).searchParams.get('any'),firstRoute);
+assert.equal(calls.at(-1).searchParams.get('startRecord'),'2');
+await button('次の会議を調べる').onclick();
+assert.equal(calls.at(-1).searchParams.get('any'),secondRoute);
+assert.equal(calls.at(-1).searchParams.get('startRecord'),'3');
+
+// If the visible page is full, recover into the already-retrieved remainder.
+let recoverFull=false;
+payload=route=>route===firstRoute?data(Array.from({length:48},(_,i)=>i%2?reply(i+1):ask(i+1))):
+  route===lastRoute?(recoverFull?{numberOfRecords:1,meetingRecord:[recoveredMeeting]}:null):noMeetings;
+reviewReply={status:'ready',decisions:Object.fromEntries(Array.from({length:24},(_,i)=>[String(i+1),'direct'])),checked:24};
+await search();
+assert.equal(el('list').innerHTML.split('<article>').length-1,24);
+recoverFull=true;
+const overflowRetry=calls.length;
+await el('retry').onclick();
+assert.equal(calls.length,overflowRetry+1);
+assert.equal(el('list').innerHTML.split('<article>').length-1,24);
+await button('取得済みの次の質疑を見る').onclick();
+assert.match(el('list').innerHTML,/121305254X02120240213\/2/);
+assert.match(el('content').innerHTML,/関連性は未確認/);
+assert.equal(calls.length,overflowRetry+1);
+
+// With no AI search plan, retry only the failed fallback wording as well.
+modelReply={status:'unavailable'};
+let recoverFallback=false;
+payload=route=>route===firstRoute?noMeetings:
+  recoverFallback?{numberOfRecords:1,meetingRecord:[firstMeeting]}:null;
+await search();
+assert(!el('retry').hidden);
+const fallbackWording=calls.at(-1).searchParams.get('any');
+assert.notEqual(fallbackWording,firstRoute);
+recoverFallback=true;
+const fallbackRetry=calls.length;
+await el('retry').onclick();
+assert.deepEqual(calls.slice(fallbackRetry).map(u=>[u.pathname,u.searchParams.get('any')]),[['/api/meeting',fallbackWording]]);
+assert.match(el('list').innerHTML,/121305254X02020240213\/2/);
 console.log('Live transcript lookup, paging, cap, gap, escaping, error and mode isolation passed.');
