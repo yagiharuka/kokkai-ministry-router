@@ -20,13 +20,20 @@ const env = {
     assert.equal(payload.response_format.type,'json_object');
     if (mode === 'error') throw Error('transient');
     if (mode === 'quota') throw Error('daily neuron quota exceeded');
+    if (mode === 'passages') {
+      assert.deepEqual(input.candidates[0].question, ['奨学金の所得連動返還について伺います。']);
+      assert.deepEqual(input.candidates[0].answer, ['所得に連動して毎月の返還額が変わります。']);
+      assert.equal(typeof input.candidates[3].question, 'string');
+      return { response: { decisions: {'1':'direct','2':'related','3':'reject','4':'direct'},
+        evidence: {'1':[1,1],'2':[1,2],'3':[1,1],'4':[1,1],'999':[1,1]} } };
+    }
     if (input.candidates) {
       assert.equal(input.candidates[0].answer, '所得に連動して毎月の返還額が変わります。');
       return { response: { decisions: {'1':'direct','999':'direct'} } };
     }
     return { response: { anchor:'奨学金', focus:'所得連動見直し', broad_focus:'返還',
       alternate_anchor:'貸与型奨学金', alternate_focus:'返還月額',
-      official_term:'所得連動返還型奨学金制度', context:['卒業後','<script>'], committees:['文部科学委員会','文教科学委員会','予算委員会','<script>'] } };
+      official_term:'所得連動返還型奨学金制度', context:['卒業後','<script>'] } };
   } },
 };
 
@@ -37,7 +44,7 @@ assert.equal(modelCalls,0);
 const result = await worker.fetch(post(question),env);
 assert.equal(result.headers.get('Access-Control-Allow-Origin'),origin);
 assert.equal(result.headers.get('Cache-Control'),'no-store');
-assert.deepEqual(await result.json(),{status:'ready',queries:['奨学金 所得連動','奨学金 返還','所得連動返還型奨学金制度'],subject:'奨学金',context:['所得連動','返還','返還月額','卒業後'],committees:['文部科学委員会','文教科学委員会']});
+assert.deepEqual(await result.json(),{status:'ready',queries:['奨学金 所得連動','奨学金 返還','所得連動返還型奨学金制度'],subject:'奨学金',context:['所得連動','返還','返還月額','卒業後']});
 assert.equal(modelCalls,1);
 mode='error';
 assert.equal((await worker.fetch(post(question),env)).status,503);
@@ -54,9 +61,16 @@ assert.equal((await worker.fetch(review([{...candidates[0],answer:'大'.repeat(5
 assert.equal(modelCalls,2);
 assert.deepEqual(await (await worker.fetch(review(candidates),env)).json(),{status:'ready',decisions:{'1':'direct','2':'uncertain'},checked:1});
 assert.equal(modelCalls,3);
+const withRanges = row => ({...row,question_ranges:[[0,row.question.length]],answer_ranges:[[0,row.answer.length]]});
+const optedIn = [withRanges(candidates[0]),withRanges(candidates[1]),
+  withRanges({...candidates[0],id:'3'}),{...withRanges({...candidates[0],id:'4'}),question_ranges:[[0,999]]}];
+mode='passages';
+assert.deepEqual(await (await worker.fetch(review(optedIn),env)).json(),
+  {status:'ready',decisions:{'1':'direct','2':'related','3':'reject','4':'direct'},evidence:{'1':[1,1]},checked:4});
+assert.equal(modelCalls,4);
 mode='quota';
 assert.deepEqual(await (await worker.fetch(post(question),env)).json(),{status:'quota_exhausted'});
 assert.deepEqual(await (await worker.fetch(post(question),env)).json(),{status:'quota_exhausted'});
 assert.deepEqual(await (await worker.fetch(review(candidates),env)).json(),{status:'quota_exhausted'});
-assert.equal(modelCalls,4);
+assert.equal(modelCalls,5);
 console.log('Search plan endpoint, single model attempt, CORS and repeat quota stop passed.');
