@@ -198,7 +198,7 @@ assert(!el('retry').hidden);
 // A corpus search that lists only plenary meetings at the top should use
 // its final request for committee evidence, keeping the deferred wording.
 modelReply={status:'ready',queries:['学校給食 無償化','給食費 無料化','学校給食費 減免'],
-  subject:'学校給食',committees:['衆議院文部科学委員会','参議院文教科学委員会']};
+  subject:'学校給食'};
 const makeMeeting=(n,rows,name,date='2024-02-13')=>({
   ...data(rows).meetingRecord[0],issueID:'121305254X'+String(n).padStart(3,'0')+'20240213',
   nameOfMeeting:name,date,
@@ -224,7 +224,7 @@ const beforeCommittee=calls.length;
 await search();
 assert.deepEqual(calls.slice(beforeCommittee).map(u=>[u.pathname,u.searchParams.get('any'),u.searchParams.get('nameOfMeeting')]),[
   ['/api/search-plan',null,null],['/api/meeting','学校給食 無償化',null],['/api/meeting','給食費 無料化',null],
-  ['/api/meeting','学校給食','科学委員会'],['/api/search-pairs',null,null],
+  ['/api/meeting','学校給食 無償化','委員会'],['/api/search-pairs',null,null],
 ]);
 assert(reviewBody.candidates.some(p=>p.question.includes('佐藤委員')&&p.answer.includes('費用の支援')));
 await el('actions').children.find(b=>b.textContent==='次の会議を調べる').onclick();

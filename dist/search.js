@@ -353,8 +353,6 @@ async function chooseSearchRoutes(state, op) {
     state.aiRoutes = aiQueries;
     state.subject = typeof data.subject==='string'&&/^[\p{L}\p{N}々ー・]{2,16}$/u.test(data.subject)
      ?data.subject:aiQueries[0].split(' ')[0];
-    state.committees = Array.isArray(data.committees)?data.committees.filter(name=>typeof name==='string'&&
-     /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー・]{1,20}(?:委員会|分科会|審査会|調査会)$/u.test(name)).slice(0,2):[];
     state.originalRoute = state.routes[0];
     state.routes = [...new Set([...aiQueries, ...state.routes])];
     const context = Array.isArray(data.context) ? data.context.filter(value =>
@@ -417,20 +415,6 @@ function searchSources(routes){
  }
  return sources;
 }
-// Standing committees listed by the House of Representatives and the
-// House of Councillors. Only used to validate a search filter.
-const standingCommittees=new Set([
- '内閣','総務','法務','外務','外交防衛','財務金融','財政金融','文部科学','文教科学','厚生労働',
- '農林水産','経済産業','国土交通','環境','安全保障','国家基本政策','予算','決算行政監視',
- '決算','行政監視','議院運営','懲罰',
-].map(name=>name+'委員会'));
-function committeeFilter(name){
- const title=name.replace(/^(?:衆議院|参議院|衆院|参院)/u,'');
- if(!standingCommittees.has(title))return '';
- // NDL uses partial matching. The shared suffix can include the
- // corresponding committee in the other house despite different prefixes.
- return title.match(/^\p{Script=Han}{2,}(\p{Script=Han}{2}委員会)$/u)?.[1]??title;
-}
 function alternateWording(state,original){
  const [anchor,focus]=state.aiRoutes[0].split(' ');
  if(!focus)return '';
@@ -468,9 +452,13 @@ function chooseThirdSource(state,original,pages){
  const meetings=new Map(pages.flatMap(page=>page.meetings.map(m=>[m.issueID,m.nameOfMeeting])));
  const plenary=[...meetings.values()].filter(name=>name==='本会議').length;
  if(state.subject&&meetings.size>=4&&plenary*4>=meetings.size*3&&pages.some(page=>page.next)){
-  // A long block of plenary records shouldn't use all three lookups.
-  const committee=state.committees?.map(committeeFilter).find(Boolean)||'委員会';
-  return {route:state.subject,committee,start:1};
+  // Search the same focused wording across committees. The API
+  // lists plenary records first and can group results by committee.
+  // Don't use a guessed committee name or discard the original condition.
+  const originalWords=state.originalRoute?.split(' ')??[];
+  const userTopic=originalWords.length>=2&&fold(originalWords[0])===fold(state.subject);
+  const route=userTopic?state.originalRoute:pages.find(page=>page.meetings.length)?.source.route??state.subject;
+  return {route,committee:'委員会',start:1};
  }
  return original;
 }
@@ -556,7 +544,7 @@ async function run(state,source,automatic=false,continuation=null){
  };
  try{
   if(automatic){
-   await chooseSearchRoutes(state,op);
+   if(!state.aiRoutes)await chooseSearchRoutes(state,op);
    if(op.stopped)throw Error('中止しました。');
    $('plan-note').textContent=state.notice;
   }
@@ -565,13 +553,7 @@ async function run(state,source,automatic=false,continuation=null){
    automatic?searchSources(state.routes).slice(0,2):[source];
   for(const [i,attempt] of attempts.entries()){
    source=i===2?chooseThirdSource(state,attempt,pages):attempt;
-   if(source!==attempt){
-    sidelined.push(attempt);
-    const otherCommittee=state.committees?.map(committeeFilter).find(name=>name&&name!==source.committee);
-    if(source.committee&&otherCommittee&&otherCommittee!==source.committee){
-     sidelined.push({...source,committee:otherCommittee});
-    }
-   }
+   if(source!==attempt)sidelined.push(attempt);
    let data;
    try{data=await getBatch(source,op);}catch(error){
     if(op.stopped||!planned)throw error;

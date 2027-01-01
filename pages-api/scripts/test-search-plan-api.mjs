@@ -26,7 +26,7 @@ const env = {
     }
     return { response: { anchor:'奨学金', focus:'所得連動見直し', broad_focus:'返還',
       alternate_anchor:'貸与型奨学金', alternate_focus:'返還月額',
-      official_term:'所得連動返還型奨学金制度', context:['卒業後','<script>'], committees:['文部科学委員会','文教科学委員会','予算委員会','<script>'] } };
+      official_term:'所得連動返還型奨学金制度', context:['卒業後','<script>'] } };
   } },
 };
 
@@ -37,7 +37,7 @@ assert.equal(modelCalls,0);
 const result = await worker.fetch(post(question),env);
 assert.equal(result.headers.get('Access-Control-Allow-Origin'),origin);
 assert.equal(result.headers.get('Cache-Control'),'no-store');
-assert.deepEqual(await result.json(),{status:'ready',queries:['奨学金 所得連動','奨学金 返還','所得連動返還型奨学金制度'],subject:'奨学金',context:['所得連動','返還','返還月額','卒業後'],committees:['文部科学委員会','文教科学委員会']});
+assert.deepEqual(await result.json(),{status:'ready',queries:['奨学金 所得連動','奨学金 返還','所得連動返還型奨学金制度'],subject:'奨学金',context:['所得連動','返還','返還月額','卒業後']});
 assert.equal(modelCalls,1);
 mode='error';
 assert.equal((await worker.fetch(post(question),env)).status,503);

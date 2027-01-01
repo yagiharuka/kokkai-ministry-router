@@ -261,7 +261,7 @@ async function searchModelResponse(request, env, ctx, review = false) {
       : await prepareSemanticPlan(input.question, env, fetch, null, { singleAttempt: true });
     if (result.status === 'ready') return respond(review
       ? { status: 'ready', decisions: result.decisions, checked: result.checked }
-      : { status: 'ready', queries: result.queries, subject: result.subject, context: result.context, committees: result.committees });
+      : { status: 'ready', queries: result.queries, subject: result.subject, context: result.context });
     const error = result.error_code ?? result.status;
     if (error === 'quota_exhausted') {
       await recordQuotaPause(ctx);
@@ -365,7 +365,7 @@ export default {
       const ready = semanticConfiguration(env).ready, paused = ready && await knownQuotaPause(env);
       return withCors(Response.json({ routing_version: publicRoutingVersion, assessment_method: 'semantic',
         model_provider: 'cloudflare', model_ready: ready, can_analyze: Boolean(ready && !paused),
-        search_plan_version: 9,
+        search_plan_version: 10,
         ...(paused ? { assessment_error: 'quota_exhausted', quota_reset_at: new Date(paused).toISOString() } : {}),
         paid_fallback: false }, { headers: { 'cache-control': 'no-store' } }));
     }
