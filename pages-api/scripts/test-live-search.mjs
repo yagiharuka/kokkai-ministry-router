@@ -5,6 +5,8 @@ import {readFile} from 'node:fs/promises';
 
 const read=file=>readFile(new URL('../../dist/'+file,import.meta.url),'utf8');
 const html=await read('index.html');
+assert(html.indexOf('id="content"')<html.indexOf('<details id="search-details">'));
+assert(html.indexOf('id="stats"')>html.indexOf('<details id="search-details">'));
 function element(hidden=false){
   return {hidden,children:[],listeners:{},innerHTML:'',value:'',
     setAttribute(k,v){this[k]=v},
@@ -35,7 +37,8 @@ const sandbox=vm.createContext({
     }
     if(new URL(url).pathname==='/api/search-pairs'){
       reviewBody=JSON.parse(options.body);
-      return {ok:reviewReply?.status==='ready',json:async()=>reviewReply??{status:'unavailable'}};
+      const response=typeof reviewReply==='function'?await reviewReply():reviewReply;
+      return {ok:response?.status==='ready',json:async()=>response??{status:'unavailable'}};
     }
     const result=typeof payload==='function'?payload(new URL(url).searchParams.get('any')):payload;
     return {ok:!!result,status:503,json:async()=>result};
@@ -114,13 +117,21 @@ assert(reviewBody.candidates.some(p=>p.question.includes('伺います')&&p.answ
 assert.match(el('content').innerHTML,/直接関連 1組 ／ 参考 1組/);
 assert.equal(el('list').innerHTML.split('<article>').length-1,2);
 assert(el('list').innerHTML.includes('121305254X00520240213/4'));
+const callsBeforeInspection=calls.length;
+el('actions').children.find(b=>b.textContent==='取得した全3組を見る').onclick();
+assert.equal(el('list').innerHTML.split('<article>').length-1,3);
+assert.match(el('list').innerHTML,/AIで除外/);
+el('actions').children.find(b=>b.textContent==='AIの確認結果に戻る').onclick();
+assert.equal(el('list').innerHTML.split('<article>').length-1,2);
+assert.equal(calls.length,callsBeforeInspection);
+
 assert.match(el('plan-note').textContent,/AIの検索語/);
 assert(!el('plan-note').textContent.includes('<b>'));
 assert.equal(calls.filter(u=>u.pathname==='/api/search-plan').length,plans+1);
 assert.equal(el('results').innerHTML,'');
 reviewReply={status:'unavailable'};
 await search();
-assert.match(el('stats').textContent,/関連性未確認/);
+assert.match(el('content').innerHTML,/関連性未確認/);
 assert.equal(el('list').innerHTML.split('<article>').length-1,3);
 modelReply={status:'ready',queries:['無関係な造語','別の造語']};
 payload=data([ask(1),reply(2)]);
@@ -133,4 +144,55 @@ modelReply={status:'quota_exhausted'};
 await search();
 assert.match(el('plan-note').textContent,/無料枠が上限/);
 assert.equal(calls.at(-1).searchParams.get('any'),'学校給食 無償化');
+// The API returned this committee for バイドール制度. Both of its
+// speeches use the punctuated name and must keep their source linking.
+el('question').value='バイドール制度をどう考えているか';
+modelReply={status:'ready',queries:['バイドール制度 評価','バイドール制度','バイドール制度 考え方']};
+payload=route=>route.includes('考え方')?{numberOfRecords:0}:data([
+  {...ask(256),speaker:'櫻井祥子',speech:'日本版バイ・ドール制度は、研究開発の向上にどの程度寄与したのか伺います。'},
+  {...reply(257),speaker:'赤澤亮正',speakerPosition:'経済産業大臣',speech:'日本版バイ・ドール制度は特許権等の活用を後押しし、一定の効果があったと考えています。'},
+]);
+let reviewStarted,finishReview;
+const reviewing=new Promise(resolve=>{reviewStarted=resolve});
+const pendingReview=new Promise(resolve=>{finishReview=resolve});
+reviewReply=()=>{reviewStarted();return pendingReview};
+const searching=search();
+await reviewing;
+assert(!el('live-results').hidden);
+assert.match(el('content').innerHTML,/関連性は確認中/);
+assert.match(el('list').innerHTML,/バイ・ドール制度/);
+assert.match(el('list').innerHTML,/121305254X00520240213\/257/);
+assert.equal(reviewBody.candidates.length,1);
+assert.match(reviewBody.candidates[0].answer,/日本版バイ・ドール制度/);
+finishReview({status:'ready',decisions:{'1':'direct'},checked:1});
+await searching;
+assert.match(el('content').innerHTML,/直接関連 1組/);
+
+// A large first batch can be about the wrong topic. Run the remaining
+// distinct wording even when four or more candidate answers already exist.
+el('question').value=question;
+modelReply={status:'ready',queries:['学校給食 無償化','給食費 無料化','学校給食費 減免']};
+payload=route=>{
+  if(route==='学校給食費 減免')return data([
+    {...ask(21),speech:'学校給食費の減免について伺います。'},
+    {...reply(22),speech:'学校給食費の減免を拡大します。'},
+  ]);
+  return data(Array.from({length:10},(_,i)=>i%2?reply(i+1):ask(i+1)));
+};
+reviewReply={status:'unavailable'};
+const beforeExpansion=calls.length;
+await search();
+assert.deepEqual(calls.slice(beforeExpansion).map(u=>u.searchParams.get('any')),
+  [null,'学校給食 無償化','給食費 無料化','学校給食費 減免',null]);
+assert(reviewBody.candidates.some(p=>p.answer.includes('学校給食費の減免を拡大')));
+assert.match(el('list').innerHTML,/121305254X00520240213\/22/);
+// One alternate failing must not prevent source pairs already received
+// from being checked or make a partial result look exhaustive.
+const successfulPayload=payload;
+payload=route=>route==='学校給食費 減免'?null:successfulPayload(route);
+reviewReply={status:'ready',decisions:{'1':'direct'},checked:1};
+await search();
+assert.match(el('content').innerHTML,/直接関連 1組/);
+assert.match(el('content').innerHTML,/一部の会議録を取得できませんでした/);
+assert(!el('retry').hidden);
 console.log('Live transcript lookup, paging, cap, gap, escaping, error and mode isolation passed.');

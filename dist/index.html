@@ -3,7 +3,7 @@
 <title>国会答弁ナビ｜会議録検索と担当候補の判定</title>
 <meta name="description" content="質問案を自由文で入力し、国会の質問と答弁を原文付きで検索。答弁割り振りエージェントで担当省庁の候補も調べられます。">
 <meta name="referrer" content="no-referrer">
-<link rel="stylesheet" href="style.css?v=20261229-1">
+<link rel="stylesheet" href="style.css?v=20270101-1">
 </head>
 <body><header><svg width="31" height="31" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#0b7069"/><path d="M6 10L16 5L26 10ZM6 24H26M9 13V21M14 13V21M18 13V21M23 13V21" stroke="#fff" stroke-width="2" fill="none"/></svg><strong>国会答弁ナビ</strong><span>国立国会図書館の会議録を参照</span></header>
 <main><section class="hero"><svg class="art" viewBox="0 0 360 138" fill="none" aria-hidden="true"><defs><pattern id="cols" width="12" height="42" patternUnits="userSpaceOnUse"><path d="M1 0V39M4 1V39" stroke="#92b9bf" stroke-width="1.4"/></pattern><g id="wing" stroke="#98c1c6"><path d="M0 129V92H28V79H61V90H109V69H148V129Z" fill="#254b5d"/><path d="M0 99H29V86H61V97H109V77H146V122H0Z" fill="url(#cols)"/><path d="M28 93H61M109 84H145M0 124H150M0 114H110"/></g></defs><circle cx="202" cy="67" r="48" fill="#dfb068"/><use href="#wing"/><use href="#wing" transform="translate(360 0) scale(-1 1)"/><g stroke="#acd2d4" fill="#234b5c" stroke-width="1.4"><path d="M143 128V55H151V45L172 21H188L209 45V55H217V128Z"/><path d="M149 45H211M155 40H205M159 35H201M164 30H196M169 25H191M140 55H220V61H140ZM142 81H218M138 89H222V95H138Z"/><path d="M151 65H209V79H151ZM147 96H213V122H147Z" fill="url(#cols)"/><path d="M166 122V104Q180 88 194 104V122ZM139 123H221V128H139ZM130 129H230V134H130Z"/><path d="M180 20V5L193 9L180 13"/></g></svg>
@@ -17,14 +17,21 @@
 </section>
 <span id="length">0 / 1200字</span>
 <section id="live-panel">
-<div id="preview"></div>
-<div class="sub">CloudflareのAIで検索語を作り、取得した質問・答弁の抜粋を入力文と照合します。国立国会図書館には検索語を送ります。</div>
-<p class="sub" id="plan-note"></p>
 <div class="status"><span id="live-status" role="status" hidden></span><button class="choice" id="cancel" hidden>中止</button><button class="choice" id="retry" hidden>再試行</button></div>
-<section id="live-results" hidden>
-<div id="stats"></div><div id="actions"></div>
+<section id="live-results" aria-label="会議録の検索結果" hidden>
+<div id="content"></div>
+<div id="actions"></div>
+</section>
+<details id="search-details">
+<summary>検索の詳細</summary>
+<div id="preview"></div>
+<p class="sub" id="plan-note"></p>
+<div id="stats"></div>
+<p class="sub" id="matched-terms" hidden></p>
+<div id="route-actions"></div>
 <form id="revise" hidden><label for="exact">検索語を調整</label><input id="exact" maxlength="160" required aria-label="検索語を調整"><button class="choice">この語で検索</button></form>
-<div id="content"></div></section>
+<p class="sub">CloudflareのAIで検索語を作り、取得した質問・答弁の抜粋を入力文と照合します。国立国会図書館には検索語を送ります。</p>
+</details>
 </section>
 <section id="analysis-panel" hidden>
 <form id="form"></form>
@@ -35,5 +42,5 @@
 </section>
 <footer>出典　<a href="https://kokkai.ndl.go.jp/" rel="noopener noreferrer" target="_blank">国立国会図書館「国会会議録検索システム」</a><br>検索語ごとに最大8会議を取得し、議員の質問と政府答弁を最大24組照合します。質問と答弁の対応や正式な所管は、原文でご確認ください。肩書は当時のものです。</footer></main>
 <script src="app.js?v=20261221-93"></script>
-<script src="search.js?v=20261231-1"></script>
+<script src="search.js?v=20270101-1"></script>
 </body></html>

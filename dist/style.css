@@ -100,13 +100,20 @@ footer{margin-top:30px}
 :is(#go,#submit){width:100%;justify-content:center}
 :is(#go,#submit) svg{display:block}
 .hero p{max-width:69%}
-textarea{height:142px;padding:6px}
+#question{height:96px;padding:6px}
 }
 
 #stats{font-size:15px;font-weight:600;color:#113b52;white-space:pre-line;overflow-wrap:anywhere}
-#actions,.status:not(:has([hidden]:first-child)),#revise:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:9px;margin:12px 0}
+#actions:not(:empty),#route-actions:not(:empty),.status:has(:not([hidden])),#revise:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:9px;margin:12px 0}
 #preview:not(:empty){margin-top:14px;font-size:15px;color:#005c56;overflow-wrap:anywhere}
-#live-results{margin:22px 0}
+#live-results{margin:12px 0 20px}
+#search-details{margin:12px 0;padding:0 14px;border:1px solid #cfdee2;border-radius:9px;background:#fff}
+#search-details>summary{padding:9px 0;color:#15516a;font-size:15px;font-weight:600;cursor:pointer;list-style:none}
+#search-details>summary::before{content:"＋";margin-right:6px}
+#search-details[open]>summary::before{content:"−"}
+#search-details[open]{padding-bottom:8px}
+#search-details .sub:empty{display:none}
+#live-results .result-note{font-size:14px;color:#385262;margin:3px 0 12px}
 #revise{font-size:14px;color:#385262}
 #exact{flex:1;min-width:125px;font-size:16px;border:1px solid #aac2ca;border-radius:7px;padding:6px 9px}
 #live-status{color:#15516a;font-size:15px}
