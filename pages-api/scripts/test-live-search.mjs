@@ -2,6 +2,51 @@
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
+import {previewSearchApi, previewSearchVersion, productionSearchApi, searchCodeForPreview, searchPreviewTransport, searchSiteOrigin}
+  from './search-preview-transport.mjs';
+
+const preview = process.argv.includes('--preview');
+const expectedWorker = new URL(preview ? previewSearchApi : productionSearchApi).origin;
+if (preview) {
+  const allowed = { 'Access-Control-Allow-Origin': searchSiteOrigin };
+  const reply = (body, status = 200, headers = allowed) => Response.json(body, { status, headers });
+  const ready = { search_plan_version: previewSearchVersion, model_ready: true, can_analyze: true, paid_fallback: false };
+  const statusUrl = previewSearchApi + '/status', planUrl = previewSearchApi + '/search-plan';
+  const sent = [];
+  let status = ready, cors = allowed;
+  const sender = async (url, init) => {
+    sent.push(url);
+    assert.equal(init.headers.get('Origin'), searchSiteOrigin);
+    assert.equal(init.credentials, 'omit');
+    assert.equal(init.redirect, 'error');
+    if (init.method === 'POST') assert.equal(init.headers.get('Content-Type'), 'text/plain;charset=UTF-8');
+    return url === statusUrl ? reply(status, 200, cors) : reply({ status: 'quota_exhausted' }, 429);
+  };
+  const preflightOnly = searchPreviewTransport(sender);
+  await preflightOnly(statusUrl);
+  await assert.rejects(preflightOnly(planUrl, { method: 'POST' }), /No approved model calls/);
+  await assert.rejects(preflightOnly(productionSearchApi + '/search-plan', { method: 'POST' }), /dedicated preview Worker/);
+  assert.equal(sent.length, 1);
+  const transport = searchPreviewTransport(sender, { approvedModelCalls: 2 });
+  await assert.rejects(transport(planUrl, { method: 'POST' }), /status is not ready/);
+  status = { ...ready, search_plan_version: 10 };
+  await assert.rejects(transport(statusUrl), /Unexpected preview search contract/);
+  await assert.rejects(transport(planUrl, { method: 'POST' }), /status is not ready/);
+  status = { ...ready, paid_fallback: true };
+  await assert.rejects(transport(statusUrl), /Paid fallback/);
+  status = ready;
+  cors = { 'Access-Control-Allow-Origin': '*' };
+  await assert.rejects(transport(statusUrl), /Unexpected preview CORS origin/);
+  cors = allowed;
+  status = { ...ready, can_analyze: false };
+  await transport(statusUrl);
+  await assert.rejects(transport(planUrl, { method: 'POST' }), /status is not ready/);
+  status = ready;
+  await transport(statusUrl);
+  assert.equal((await transport(planUrl, { method: 'POST' })).status, 429);
+  await assert.rejects(transport(previewSearchApi + '/search-pairs', { method: 'POST' }), /status is not ready/);
+  assert.equal(sent.filter(url => url !== statusUrl).length, 1);
+}
 
 const read=file=>readFile(new URL('../../dist/'+file,import.meta.url),'utf8');
 const html=await read('index.html');
@@ -29,25 +74,28 @@ const sandbox=vm.createContext({
   Intl,AbortController,setTimeout,clearTimeout,URLSearchParams,
   Date:{now:()=>now+=4000},
   fetch:async (url, options)=>{
-    calls.push(new URL(url));
-    if (new URL(url).pathname==='/api/search-plan') {
+    const target=new URL(url);
+    calls.push(target);
+    assert.equal(target.origin,target.pathname==='/api/meeting'?'https://kokkai.ndl.go.jp':expectedWorker);
+    if (target.pathname==='/api/search-plan') {
       assert.equal(options.method,'POST');
       assert.equal(options.body,elements.get('question').value);
       if(waitForPlan)await waitForPlan;
       return {ok:modelReply.status==='ready',json:async()=>modelReply};
     }
-    if(new URL(url).pathname==='/api/search-pairs'){
+    if(target.pathname==='/api/search-pairs'){
       reviewBody=JSON.parse(options.body);
       const response=typeof reviewReply==='function'?await reviewReply():reviewReply;
       return {ok:response?.status==='ready',json:async()=>response??{status:'unavailable'}};
     }
-    const result=typeof payload==='function'?payload(new URL(url).searchParams.get('any'),new URL(url)):payload;
+    const result=typeof payload==='function'?payload(target.searchParams.get('any'),target):payload;
     return {ok:!!result,status:503,json:async()=>result};
   }
 });
 for(const file of ['app.js','search.js']){
   assert(html.includes('src="'+file+'?v='));
-  vm.runInContext(await read(file),sandbox);
+  const code=await read(file);
+  vm.runInContext(preview&&file==='search.js'?searchCodeForPreview(code):code,sandbox);
 }
 const event={preventDefault(){}};
 for(const [query,expected] of [
@@ -386,8 +434,11 @@ waitForPlan=null;
 await pendingSearch;
 assert.equal(calls.slice(firstParallel).filter(u=>u.pathname==='/api/meeting').length,3);
 assert.equal(calls.slice(firstParallel).filter(u=>u.searchParams.get('any')===named||u.searchParams.get('any')==='バイ・ドール制度').length,1);
-const firstPassage=reviewBody.candidates[0].question.slice(...reviewBody.candidates[0].question_ranges[0]);
+const citedCandidate=reviewBody.candidates[0];
+const firstPassage=citedCandidate.question.slice(...citedCandidate.question_ranges[0]);
 assert(questionText.includes(firstPassage));
+assert.equal(citedCandidate.answer.slice(...citedCandidate.answer_ranges[0]),answerText);
+assert(el('list').innerHTML.includes('<blockquote>'+firstPassage.trim()+'</blockquote>'));
 assert.match(el('list').innerHTML,/AIが参照した原文/);
 assert.match(el('list').innerHTML,/<blockquote>バイドール制度の利用を進めています。<\/blockquote>/);
 assert.match(el('list').innerHTML,/直接関連/);
@@ -403,6 +454,14 @@ assert.match(el('list').innerHTML,/参考/);
 assert.doesNotMatch(el('list').innerHTML,/AIが参照した原文/);
 await button('次の会議を調べる').onclick();
 assert.equal(calls.at(-1).searchParams.get('any'),named+' 評価');
+
+// The old Worker can return decisions without evidence. That response
+// must never satisfy the preview check for numbered excerpts.
+reviewReply={status:'ready',decisions:{'1':'direct'},checked:1};
+await search();
+assert.match(el('list').innerHTML,/直接関連/);
+assert.match(el('list').innerHTML,/AIが参照した箇所は表示できません/);
+assert.doesNotMatch(el('list').innerHTML,/<blockquote>/);
 
 // Both sides of the initial search can be cancelled using their own signal.
 el('question').value=named+'について教えてください';
@@ -454,3 +513,6 @@ for(const [key,source] of [['question',speechWith(lateQuestion)],['answer',speec
  }
 }
 console.log('Stored-page review retries, known cursors and scope-bearing excerpts passed.');
+
+if(preview)console.log('Preview host, Origin, no-paid v12 gate, quota stop and numbered quotation contract passed.');
+for(const request of calls)assert.equal(request.origin,request.pathname==='/api/meeting'?'https://kokkai.ndl.go.jp':expectedWorker);
