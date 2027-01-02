@@ -2,6 +2,51 @@
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
+import {previewSearchApi, previewSearchVersion, productionSearchApi, searchCodeForPreview, searchPreviewTransport, searchSiteOrigin}
+  from './search-preview-transport.mjs';
+
+const preview = process.argv.includes('--preview');
+const expectedWorker = new URL(preview ? previewSearchApi : productionSearchApi).origin;
+if (preview) {
+  const allowed = { 'Access-Control-Allow-Origin': searchSiteOrigin };
+  const reply = (body, status = 200, headers = allowed) => Response.json(body, { status, headers });
+  const ready = { search_plan_version: previewSearchVersion, model_ready: true, can_analyze: true, paid_fallback: false };
+  const statusUrl = previewSearchApi + '/status', planUrl = previewSearchApi + '/search-plan';
+  const sent = [];
+  let status = ready, cors = allowed;
+  const sender = async (url, init) => {
+    sent.push(url);
+    assert.equal(init.headers.get('Origin'), searchSiteOrigin);
+    assert.equal(init.credentials, 'omit');
+    assert.equal(init.redirect, 'error');
+    if (init.method === 'POST') assert.equal(init.headers.get('Content-Type'), 'text/plain;charset=UTF-8');
+    return url === statusUrl ? reply(status, 200, cors) : reply({ status: 'quota_exhausted' }, 429);
+  };
+  const preflightOnly = searchPreviewTransport(sender);
+  await preflightOnly(statusUrl);
+  await assert.rejects(preflightOnly(planUrl, { method: 'POST' }), /No approved model calls/);
+  await assert.rejects(preflightOnly(productionSearchApi + '/search-plan', { method: 'POST' }), /dedicated preview Worker/);
+  assert.equal(sent.length, 1);
+  const transport = searchPreviewTransport(sender, { approvedModelCalls: 2 });
+  await assert.rejects(transport(planUrl, { method: 'POST' }), /status is not ready/);
+  status = { ...ready, search_plan_version: previewSearchVersion - 1 };
+  await assert.rejects(transport(statusUrl), /Unexpected preview search contract/);
+  await assert.rejects(transport(planUrl, { method: 'POST' }), /status is not ready/);
+  status = { ...ready, paid_fallback: true };
+  await assert.rejects(transport(statusUrl), /Paid fallback/);
+  status = ready;
+  cors = { 'Access-Control-Allow-Origin': '*' };
+  await assert.rejects(transport(statusUrl), /Unexpected preview CORS origin/);
+  cors = allowed;
+  status = { ...ready, can_analyze: false };
+  await transport(statusUrl);
+  await assert.rejects(transport(planUrl, { method: 'POST' }), /status is not ready/);
+  status = ready;
+  await transport(statusUrl);
+  assert.equal((await transport(planUrl, { method: 'POST' })).status, 429);
+  await assert.rejects(transport(previewSearchApi + '/search-pairs', { method: 'POST' }), /status is not ready/);
+  assert.equal(sent.filter(url => url !== statusUrl).length, 1);
+}
 
 const read=file=>readFile(new URL('../../dist/'+file,import.meta.url),'utf8');
 const html=await read('index.html');
@@ -23,30 +68,34 @@ for(const [,id,attrs] of html.matchAll(/ id="([^"]+)"([^>]*)>/g)){
 elements.set('list',element());
 const el=id=>elements.get(id);
 const calls=[];
-let payload,now=0,reviewBody,reviewReply,modelReply={status:'unavailable'};
+let payload,now=0,reviewBody,reviewReply,modelReply={status:'unavailable'},waitForPlan;
 const sandbox=vm.createContext({
   document:{getElementById:el,createElement:()=>element()},
   Intl,AbortController,setTimeout,clearTimeout,URLSearchParams,
   Date:{now:()=>now+=4000},
   fetch:async (url, options)=>{
-    calls.push(new URL(url));
-    if (new URL(url).pathname==='/api/search-plan') {
+    const target=new URL(url);
+    calls.push(target);
+    assert.equal(target.origin,target.pathname==='/api/meeting'?'https://kokkai.ndl.go.jp':expectedWorker);
+    if (target.pathname==='/api/search-plan') {
       assert.equal(options.method,'POST');
       assert.equal(options.body,elements.get('question').value);
+      if(waitForPlan)await waitForPlan;
       return {ok:modelReply.status==='ready',json:async()=>modelReply};
     }
-    if(new URL(url).pathname==='/api/search-pairs'){
+    if(target.pathname==='/api/search-pairs'){
       reviewBody=JSON.parse(options.body);
       const response=typeof reviewReply==='function'?await reviewReply():reviewReply;
       return {ok:response?.status==='ready',json:async()=>response??{status:'unavailable'}};
     }
-    const result=typeof payload==='function'?payload(new URL(url).searchParams.get('any'),new URL(url)):payload;
+    const result=typeof payload==='function'?payload(target.searchParams.get('any'),target):payload;
     return {ok:!!result,status:503,json:async()=>result};
   }
 });
 for(const file of ['app.js','search.js']){
   assert(html.includes('src="'+file+'?v='));
-  vm.runInContext(await read(file),sandbox);
+  const code=await read(file);
+  vm.runInContext(preview&&file==='search.js'?searchCodeForPreview(code):code,sandbox);
 }
 const event={preventDefault(){}};
 for(const [query,expected] of [
@@ -66,7 +115,10 @@ assert.equal(calls.length,0);
 const ask=i=>({speechOrder:i,speaker:'質問者',speakerGroup:'会派',speech:'学校給食の無償化について伺います。'});
 const reply=i=>({speechOrder:i,speaker:'答弁者',speakerPosition:'文部科学大臣',speech:'<test>必要な支援を行います。'});
 const data=rows=>({numberOfRecords:1,meetingRecord:[{issueID:'121305254X00520240213',date:'2024-02-13',nameOfHouse:'衆議院',nameOfMeeting:'委員会',speechRecord:rows}]});
-const search=()=>el('search').onsubmit(event);
+const search=({reuse=false}={})=>{
+ if(!reuse)now+=3*60*1000;
+ return el('search').onsubmit(event);
+};
 payload={...data([ask(1),reply(2)]),numberOfRecords:9,nextRecordPosition:9};
 await search();
 assert.equal(calls.length,2);
@@ -312,7 +364,7 @@ assert.equal(calls.at(-1).searchParams.get('startRecord'),'3');
 
 // If the visible page is full, recover into the already-retrieved remainder.
 let recoverFull=false;
-payload=route=>route===firstRoute?data(Array.from({length:48},(_,i)=>i%2?reply(i+1):ask(i+1))):
+payload=route=>route===firstRoute?{...data(Array.from({length:48},(_,i)=>i%2?reply(i+1):ask(i+1))),numberOfRecords:2,nextRecordPosition:2}:
   route===lastRoute?(recoverFull?{numberOfRecords:1,meetingRecord:[recoveredMeeting]}:null):noMeetings;
 reviewReply={status:'ready',decisions:Object.fromEntries(Array.from({length:24},(_,i)=>[String(i+1),'direct'])),checked:24};
 await search();
@@ -326,6 +378,27 @@ await button('取得済みの次の質疑を見る').onclick();
 assert.match(el('list').innerHTML,/121305254X02120240213\/2/);
 assert.match(el('content').innerHTML,/関連性は未確認/);
 assert.equal(calls.length,overflowRetry+1);
+assert.doesNotMatch(el('stats').textContent,/関連性を確認した候補/,'A stored page starts with its own review status');
+const storedReviewStart=calls.length;
+reviewReply={status:'quota_exhausted'};
+await button('このページの関連性を確認').onclick();
+assert.match(el('content').innerHTML,/無料枠の上限/);
+assert.match(el('list').innerHTML,/121305254X02120240213\/2/);
+assert(button('未確認の質疑だけを判定'),'The same page stays reviewable after a failed attempt');
+
+const storedButton=button('未確認の質疑だけを判定');
+reviewReply=async()=>({status:'ready',decisions:{'1':'direct'},checked:1,evidence:{'1':[1,1]}});
+await Promise.all([storedButton.onclick(),storedButton.onclick()]);
+assert.deepEqual(calls.slice(storedReviewStart).map(u=>u.pathname),['/api/search-pairs','/api/search-pairs']);
+assert.equal(reviewBody.candidates.length,1);
+assert.match(el('content').innerHTML,/直接関連 1組/);
+assert.doesNotMatch(el('content').innerHTML,/関連性は未確認/);
+assert.match(el('list').innerHTML,/AIが参照した原文/);
+assert.match(el('stats').textContent,/関連性を確認した候補　1 \/ 1組/);
+assert(!button('このページの関連性を確認'));
+await button('前の結果').onclick();
+assert.match(el('content').innerHTML,/直接関連 24組/);
+assert(button('次の会議を調べる'));
 
 // With no AI search plan, retry only the failed fallback wording as well.
 modelReply={status:'unavailable'};
@@ -341,4 +414,175 @@ const fallbackRetry=calls.length;
 await el('retry').onclick();
 assert.deepEqual(calls.slice(fallbackRetry).map(u=>[u.pathname,u.searchParams.get('any')]),[['/api/meeting',fallbackWording]]);
 assert.match(el('list').innerHTML,/121305254X02020240213\/2/);
+// A named policy can show a real pair while the planning request is pending.
+const named='バイドール制度';
+const questionText='バイドール制度について伺います。'+
+  '知的財産を事業化につなげる際に、大学と民間の協力が大切だと考えます。'.repeat(5)+'<条件>大学への支援についてお聞きします。';
+const answerText='バイドール制度の利用を進めています。';
+el('question').value=named+'について教えてください';
+modelReply={status:'ready',queries:[named+' 活用','バイ・ドール制度',named+' 評価'],subject:named};
+payload=route=>route===named?data([{...ask(1),speech:questionText},{...reply(2),speech:answerText}]):noMeetings;
+reviewReply=()=>({status:'ready',decisions:{'1':'direct'},checked:1,evidence:{'1':[1,1]}});
+let releasePlan;
+waitForPlan=new Promise(resolve=>{releasePlan=resolve});
+const firstParallel=calls.length;
+const pendingSearch=search();
+await new Promise(resolve=>setImmediate(resolve));
+assert.deepEqual(calls.slice(firstParallel).map(u=>u.pathname),['/api/search-plan','/api/meeting']);
+assert.match(el('list').innerHTML,/121305254X00520240213\/2/);
+assert.match(el('content').innerHTML,/関連性は確認中/);
+assert.doesNotMatch(el('list').innerHTML,/AIが参照した原文/);
+releasePlan();
+waitForPlan=null;
+await pendingSearch;
+assert.equal(calls.slice(firstParallel).filter(u=>u.pathname==='/api/meeting').length,3);
+assert.equal(calls.slice(firstParallel).filter(u=>u.searchParams.get('any')===named||u.searchParams.get('any')==='バイ・ドール制度').length,1);
+const citedCandidate=reviewBody.candidates[0];
+const firstPassage=citedCandidate.question.slice(...citedCandidate.question_ranges[0]);
+assert(questionText.includes(firstPassage));
+assert.equal(citedCandidate.answer.slice(...citedCandidate.answer_ranges[0]),answerText);
+assert(el('list').innerHTML.includes('<blockquote>'+firstPassage.trim()+'</blockquote>'));
+assert.match(el('list').innerHTML,/AIが参照した原文/);
+assert.match(el('list').innerHTML,/<blockquote>バイドール制度の利用を進めています。<\/blockquote>/);
+assert.match(el('list').innerHTML,/直接関連/);
+
+// Different wording consumes one of the three slots. The unused wording
+// stays reachable through the recorded continuation.
+modelReply={status:'ready',queries:[named+' 活用',named+' 知的財産',named+' 評価'],subject:named};
+reviewReply={status:'ready',decisions:{'1':'related'},checked:1,evidence:{'1':[0,9]}};
+const distinctStart=calls.length;
+await search();
+assert.equal(calls.slice(distinctStart).filter(u=>u.pathname==='/api/meeting').length,3);
+assert.match(el('list').innerHTML,/参考/);
+assert.doesNotMatch(el('list').innerHTML,/AIが参照した原文/);
+await button('次の会議を調べる').onclick();
+assert.equal(calls.at(-1).searchParams.get('any'),named+' 評価');
+
+// The old Worker can return decisions without evidence. That response
+// must never satisfy the preview check for numbered excerpts.
+reviewReply={status:'ready',decisions:{'1':'direct'},checked:1};
+await search();
+assert.match(el('list').innerHTML,/直接関連/);
+assert.match(el('list').innerHTML,/AIが参照した箇所は表示できません/);
+assert.doesNotMatch(el('list').innerHTML,/<blockquote>/);
+
+// Both sides of the initial search can be cancelled using their own signal.
+el('question').value=named+'について教えてください';
+modelReply={status:'unavailable'};
+waitForPlan=new Promise(resolve=>{releasePlan=resolve});
+let cancelledSignal;
+payload=()=>null;
+const initialFetch=sandbox.fetch;
+sandbox.fetch=(url,options)=>{
+ if(new URL(url).pathname==='/api/search-plan'){
+  options.signal.addEventListener('abort',releasePlan,{once:true});
+  return initialFetch(url,options);
+ }
+ cancelledSignal=options.signal;
+ return new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(Error('aborted')),{once:true}));
+};
+const cancelled=search();
+el('cancel').onclick();
+await cancelled;
+assert(cancelledSignal.aborted);
+assert.match(el('live-status').textContent,/検索を中止/);
+assert(!el('go').disabled);
+sandbox.fetch=initialFetch;
+waitForPlan=null;
+
 console.log('Live transcript lookup, paging, cap, gap, escaping, error and mode isolation passed.');
+console.log('Named-policy preview, deduplicated queries, deferred wording, evidence and parallel cancellation passed.');
+
+// Topic words occur several times in the opening and middle. Save the actual
+// condition and the answer's response even when these only occur late.
+const housing='今あるマンションに電気自動車の充電器を付けるにはどうすればいいか';
+el('question').value=housing;
+modelReply={status:'ready',queries:['マンション 充電設備'],subject:'マンション',context:['既存の区分所有','電気自動車','充電設備','合意形成']};
+const background='電気自動車の充電器や充電設備を、マンションや集合住宅に付ける事業について審議します。'.repeat(15);
+const transitions='これまでの経緯を確認し、次の論点について説明します。'.repeat(50);
+const speechWith=(clause)=>background+transitions+clause+transitions+background;
+const lateQuestion='既存の区分所有マンションの場合、充電設備の設置に向けた合意形成が必要です。どのような支援がありますか。';
+const lateAnswer='既存の区分所有マンションの充電設備を設置するには総会の決議が必要です。合意形成を支えるために管理組合向けの手引を用意しています。';
+payload=route=>route==='マンション 充電設備'?data([{...ask(1),speech:speechWith(lateQuestion)},{...reply(2),speech:speechWith(lateAnswer)}]):noMeetings;
+reviewReply={status:'ready',decisions:{'1':'direct'},checked:1};
+await search();
+const scopedCandidate=reviewBody.candidates[0];
+assert(scopedCandidate.question.includes(lateQuestion.split('。')[0]+'。'));
+assert(scopedCandidate.answer.includes(lateAnswer));
+assert(scopedCandidate.question.length<=520 && scopedCandidate.answer.length<=580);
+for(const [key,source] of [['question',speechWith(lateQuestion)],['answer',speechWith(lateAnswer)]]){
+ for(const range of scopedCandidate[key+'_ranges']){
+  assert(source.includes(scopedCandidate[key].slice(...range)));
+ }
+}
+console.log('Stored-page review retries, known cursors and scope-bearing excerpts passed.');
+
+// In a retrieved meeting the proposal can use the alternate name. The
+// same name without the requested issue, or far from it, is insufficient.
+el('question').value='既存マンションの電気自動車向け充電設備を整えてほしい';
+const evRoute='電気自動車 充電設備';
+modelReply={status:'ready',queries:[evRoute],subject:'電気自動車',aliases:['電動車','EV'],context:['充電設備','管理組合']};
+payload=route=>route===evRoute?data([
+ {...ask(1),speech:'既存の集合住宅の電動車用充電設備を設置するための支援を伺います。'},
+ {...reply(2),speech:'集合住宅の管理組合の合意形成を支援します。'},
+ {...ask(3),speech:'電動車産業の輸出について伺います。'},
+ {...reply(4),speech:'輸出相談の窓口を設けています。'},
+ {...ask(5),speech:'電動車について伺います。'+transitions+'充電設備について伺います。'},
+ {...reply(6),speech:'設備の一般的な統計をまとめています。'},
+ {...ask(7),speech:'国際会合の名称はRevenueです。充電設備について伺います。'},
+ {...reply(8),speech:'国際会合の予定を整理しています。'},
+ {...ask(9),speech:'電動車の充電設備が必要です。本日は建物の国際規格について伺います。'},
+ {...reply(10),speech:'国際規格の策定を進めています。'},
+]):noMeetings;
+reviewReply={status:'ready',decisions:{'1':'direct'},checked:1,evidence:{'1':[1,1]}};
+await search();
+assert.equal(reviewBody.candidates.length,1);
+assert.match(el('list').innerHTML,/121305254X00520240213\/2/);
+assert.doesNotMatch(el('list').innerHTML,/121305254X00520240213\/(4|6|8|10)/);
+
+// A missing model result stays separate from a deliberate hold. Retry
+// only the missing row and preserve earlier evidence, rejects and cursors.
+el('question').value=question;
+modelReply={status:'ready',queries:[firstRoute],subject:'学校給食'};
+const distinctSpeech=i=>({...reply(i*2),speech:'学校給食の無償化について答えます。資料'+i+'番を示します。'});
+payload=route=>route===firstRoute?{...data([1,2,3,4].flatMap(i=>[ask(i*2-1),distinctSpeech(i)])),numberOfRecords:9,nextRecordPosition:9}:noMeetings;
+reviewReply=()=>({status:'ready',decisions:{'1':'direct','2':'uncertain','3':'uncertain','4':'reject'},
+ checked:3,pending:['3'],evidence:{'1':[1,1]}});
+await search();
+const missing=reviewBody.candidates[2].answer;
+const initialCitation=el('list').innerHTML.match(/<blockquote>[^<]+<\/blockquote>/)[0];
+assert.match(el('content').innerHTML,/直接関連 1組 ／ 参考 0組 ／ 保留 1組 ／ 未確認 1組/);
+assert.match(el('list').innerHTML,/判断保留/);
+assert.match(el('list').innerHTML,/関連性未確認/);
+assert.match(el('stats').textContent,/3 \/ 4組/);
+const beforePending=calls.length;
+reviewReply={status:'ready',decisions:{'1':'related'},checked:1,evidence:{'1':[1,1]}};
+await button('未確認の質疑だけを判定').onclick();
+assert.deepEqual(calls.slice(beforePending).map(url=>url.pathname),['/api/search-pairs']);
+assert.deepEqual(reviewBody.candidates.map(row=>row.answer),[missing]);
+assert.match(el('content').innerHTML,/直接関連 1組 ／ 参考 1組 ／ 保留 1組/);
+assert.match(el('stats').textContent,/4 \/ 4組/);
+assert(el('list').innerHTML.includes(initialCitation));
+assert(!button('未確認の質疑だけを判定'));
+assert(button('次の会議を調べる'));
+
+const aiCallsSince=(n)=>calls.slice(n).filter(url=>url.pathname==='/api/search-plan'||url.pathname==='/api/search-pairs');
+reviewReply=()=>({status:'ready',decisions:Object.fromEntries(reviewBody.candidates.map(row=>[row.id,'direct'])),
+ evidence:Object.fromEntries(reviewBody.candidates.map(row=>[row.id,[1,1]])),checked:reviewBody.candidates.length});
+await search();
+const repeatStart=calls.length;
+await search({reuse:true});
+assert.equal(aiCallsSince(repeatStart).length,0);
+assert.match(el('plan-note').textContent,/前回の結果を使用/);
+assert.match(el('content').innerHTML,/前回の判定/);
+const changedSourceStart=calls.length;
+payload=route=>route===firstRoute?data([ask(1),{...reply(2),speech:'学校給食の無償化に向け、新しい支援を始めます。'}]):noMeetings;
+await search({reuse:true});
+assert.deepEqual(aiCallsSince(changedSourceStart).map(url=>url.pathname),['/api/search-pairs']);
+const expiredStart=calls.length;
+await search();
+assert.deepEqual(aiCallsSince(expiredStart).map(url=>url.pathname),['/api/search-plan','/api/search-pairs']);
+
+console.log('Alternate names with scope, retry of omitted judgments and exact per-tab cache passed.');
+if(preview)console.log('Preview host, Origin, no-paid v13 gate, quota stop and numbered quotation contract passed.');
+for(const request of calls)assert.equal(request.origin,request.pathname==='/api/meeting'?'https://kokkai.ndl.go.jp':expectedWorker);

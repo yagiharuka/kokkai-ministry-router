@@ -223,6 +223,22 @@ async function readSearchBody(request, maxBytes) {
 const validSearchQuestion = value => typeof value === 'string' && value.length >= 2 &&
   value.length <= 1200 && /[\p{L}\p{N}]/u.test(value);
 
+function reviewPassages(excerpt, ranges) {
+  if (!Array.isArray(ranges) || ranges.length < 1 || ranges.length > 8) return null;
+  let previousEnd = 0;
+  const passages = [];
+  for (const range of ranges) {
+    if (!Array.isArray(range) || range.length !== 2 || !range.every(Number.isInteger)) return null;
+    const [start, end] = range;
+    if (start < previousEnd || end <= start || end > excerpt.length) return null;
+    const passage = excerpt.slice(start, end);
+    if (!passage.trim() || passage.includes('[…省略…]')) return null;
+    passages.push(passage);
+    previousEnd = end;
+  }
+  return passages;
+}
+
 function parsePairReview(text) {
   let report;
   try { report = JSON.parse(text); } catch { return null; }
@@ -232,7 +248,12 @@ function parsePairReview(text) {
   if (!candidates.every((row, index) => row?.id === String(index + 1) &&
     typeof row.question === 'string' && row.question.length > 0 && row.question.length <= 520 &&
     typeof row.answer === 'string' && row.answer.length > 0 && row.answer.length <= 580)) return null;
-  return { question, candidates: candidates.map(({ id, question, answer }) => ({ id, question, answer })) };
+  return { question, candidates: candidates.map(row => {
+    const question = reviewPassages(row.question, row.question_ranges);
+    const answer = reviewPassages(row.answer, row.answer_ranges);
+    return question && answer ? { id: row.id, question, answer } :
+      { id: row.id, question: row.question, answer: row.answer };
+  }) };
 }
 
 async function searchModelResponse(request, env, ctx, review = false) {
@@ -260,8 +281,10 @@ async function searchModelResponse(request, env, ctx, review = false) {
     const result = review ? await reviewSearchPairs(input.question, input.candidates, env)
       : await prepareSemanticPlan(input.question, env, fetch, null, { singleAttempt: true });
     if (result.status === 'ready') return respond(review
-      ? { status: 'ready', decisions: result.decisions, checked: result.checked }
-      : { status: 'ready', queries: result.queries, subject: result.subject, context: result.context });
+      ? { status: 'ready', decisions: result.decisions, checked: result.checked,
+        ...(result.pending ? { pending: result.pending } : {}), ...(result.evidence ? { evidence: result.evidence } : {}) }
+      : { status: 'ready', queries: result.queries, subject: result.subject, context: result.context,
+        ...(result.aliases?.length ? { aliases: result.aliases } : {}) });
     const error = result.error_code ?? result.status;
     if (error === 'quota_exhausted') {
       await recordQuotaPause(ctx);
@@ -365,7 +388,7 @@ export default {
       const ready = semanticConfiguration(env).ready, paused = ready && await knownQuotaPause(env);
       return withCors(Response.json({ routing_version: publicRoutingVersion, assessment_method: 'semantic',
         model_provider: 'cloudflare', model_ready: ready, can_analyze: Boolean(ready && !paused),
-        search_plan_version: 10,
+        search_plan_version: 13,
         ...(paused ? { assessment_error: 'quota_exhausted', quota_reset_at: new Date(paused).toISOString() } : {}),
         paid_fallback: false }, { headers: { 'cache-control': 'no-store' } }));
     }
