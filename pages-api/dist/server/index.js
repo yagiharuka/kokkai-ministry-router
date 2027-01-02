@@ -726,8 +726,16 @@ async function reviewSearchPairs(question, candidates, env = {}, fetchModel = fe
       null, instructions, input, fetchModel);
     if (!result?.decisions || typeof result.decisions !== 'object' || Array.isArray(result.decisions)) return { status: 'unavailable' };
     const labels = new Set(['direct', 'related', 'reject', 'uncertain']);
-    const decisions = Object.fromEntries(candidates.map(({ id }) => [id, labels.has(result.decisions[id]) ? result.decisions[id] : 'uncertain']));
-    const checked = candidates.filter(({ id }) => Object.hasOwn(result.decisions, id) && labels.has(result.decisions[id])).length;
+    const decisions = {}, pending = [];
+    for (const { id } of candidates) {
+      if (Object.hasOwn(result.decisions, id) && labels.has(result.decisions[id])) decisions[id] = result.decisions[id];
+      else {
+        // Preserve the legacy fallback while identifying rows the model did not judge.
+        decisions[id] = 'uncertain';
+        pending.push(id);
+      }
+    }
+    const checked = candidates.length - pending.length;
     const evidence = {};
     for (const { id, question: passages, answer } of candidates) {
       if (!Array.isArray(passages) || !['direct', 'related'].includes(decisions[id])) continue;
@@ -736,7 +744,7 @@ async function reviewSearchPairs(question, candidates, env = {}, fetchModel = fe
           refs[0] >= 1 && refs[0] <= passages.length && refs[1] >= 1 && refs[1] <= answer.length) evidence[id] = refs;
     }
     return { status: checked ? 'ready' : 'unavailable', decisions, checked,
-      ...(Object.keys(evidence).length ? { evidence } : {}) };
+      ...(pending.length ? { pending } : {}), ...(Object.keys(evidence).length ? { evidence } : {}) };
   } catch (error) {
     return { status: publicModelError(error), failureStage: error?.message };
   }
@@ -777,11 +785,13 @@ async function prepareSemanticPlan(question, env = {}, fetchModel = fetch, searc
       const focus = narrow(data.focus);
       const broad = narrow(data.broad_focus);
       const combine = (left, right) => right && !left.includes(right) && !right.includes(left) ? left + ' ' + right : (right?.includes(left) ? right : left);
-      const alternate = combine(term(data.alternate_anchor, 16) || anchor, narrow(data.alternate_focus) || focus);
+      const alternateName = term(data.alternate_anchor, 16);
+      const alternate = combine(alternateName || anchor, narrow(data.alternate_focus) || focus);
       const official = term(data.official_term, 28);
+      const aliases = [...new Set([alternateName, official].filter(name => name && name !== anchor))];
       const queries = [...new Set([combine(anchor, focus), broad && combine(anchor, broad), official, alternate, anchor].filter(Boolean))];
       const context = [...new Set([focus, broad, narrow(data.alternate_focus), ...data.context.map(value => term(value, 16))].filter(Boolean))].slice(0, 8);
-      return { plan, queries: queries.slice(0, 3), subject: anchor, context, status: 'ready' };
+      return { plan, queries: queries.slice(0, 3), subject: anchor, aliases, context, status: 'ready' };
     }
     if (!data || Object.keys(data).length !== 1 || !Array.isArray(data.queries) || data.queries.length < 2 || data.queries.length > 4) throw new Error('invalid_search_plan');
     const queries = [...new Set(data.queries.map(query => {
@@ -1914,8 +1924,10 @@ async function searchModelResponse(request, env, ctx, review = false) {
     const result = review ? await reviewSearchPairs(input.question, input.candidates, env)
       : await prepareSemanticPlan(input.question, env, fetch, null, { singleAttempt: true });
     if (result.status === 'ready') return respond(review
-      ? { status: 'ready', decisions: result.decisions, checked: result.checked, ...(result.evidence ? { evidence: result.evidence } : {}) }
-      : { status: 'ready', queries: result.queries, subject: result.subject, context: result.context });
+      ? { status: 'ready', decisions: result.decisions, checked: result.checked,
+        ...(result.pending ? { pending: result.pending } : {}), ...(result.evidence ? { evidence: result.evidence } : {}) }
+      : { status: 'ready', queries: result.queries, subject: result.subject, context: result.context,
+        ...(result.aliases?.length ? { aliases: result.aliases } : {}) });
     const error = result.error_code ?? result.status;
     if (error === 'quota_exhausted') {
       await recordQuotaPause(ctx);
@@ -2019,7 +2031,7 @@ export default {
       const ready = semanticConfiguration(env).ready, paused = ready && await knownQuotaPause(env);
       return withCors(Response.json({ routing_version: publicRoutingVersion, assessment_method: 'semantic',
         model_provider: 'cloudflare', model_ready: ready, can_analyze: Boolean(ready && !paused),
-        search_plan_version: 12,
+        search_plan_version: 13,
         ...(paused ? { assessment_error: 'quota_exhausted', quota_reset_at: new Date(paused).toISOString() } : {}),
         paid_fallback: false }, { headers: { 'cache-control': 'no-store' } }));
     }

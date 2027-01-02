@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 export const searchSiteOrigin = 'https://yagiharuka.github.io';
 export const productionSearchApi = 'https://kokkai-ministry-router.haru620328.workers.dev/api';
 export const previewSearchApi = 'https://ai-search-check-kokkai-ministry-router.haru620328.workers.dev/api';
-export const previewSearchVersion = 12;
+export const previewSearchVersion = 13;
 
 export function searchCodeForPreview(source) {
   const declaration = "const searchApi = '" + productionSearchApi + "';";

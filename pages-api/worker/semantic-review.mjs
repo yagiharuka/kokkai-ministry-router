@@ -191,8 +191,16 @@ export async function reviewSearchPairs(question, candidates, env = {}, fetchMod
       null, instructions, input, fetchModel);
     if (!result?.decisions || typeof result.decisions !== 'object' || Array.isArray(result.decisions)) return { status: 'unavailable' };
     const labels = new Set(['direct', 'related', 'reject', 'uncertain']);
-    const decisions = Object.fromEntries(candidates.map(({ id }) => [id, labels.has(result.decisions[id]) ? result.decisions[id] : 'uncertain']));
-    const checked = candidates.filter(({ id }) => Object.hasOwn(result.decisions, id) && labels.has(result.decisions[id])).length;
+    const decisions = {}, pending = [];
+    for (const { id } of candidates) {
+      if (Object.hasOwn(result.decisions, id) && labels.has(result.decisions[id])) decisions[id] = result.decisions[id];
+      else {
+        // Preserve the legacy fallback while identifying rows the model did not judge.
+        decisions[id] = 'uncertain';
+        pending.push(id);
+      }
+    }
+    const checked = candidates.length - pending.length;
     const evidence = {};
     for (const { id, question: passages, answer } of candidates) {
       if (!Array.isArray(passages) || !['direct', 'related'].includes(decisions[id])) continue;
@@ -201,7 +209,7 @@ export async function reviewSearchPairs(question, candidates, env = {}, fetchMod
           refs[0] >= 1 && refs[0] <= passages.length && refs[1] >= 1 && refs[1] <= answer.length) evidence[id] = refs;
     }
     return { status: checked ? 'ready' : 'unavailable', decisions, checked,
-      ...(Object.keys(evidence).length ? { evidence } : {}) };
+      ...(pending.length ? { pending } : {}), ...(Object.keys(evidence).length ? { evidence } : {}) };
   } catch (error) {
     return { status: publicModelError(error), failureStage: error?.message };
   }
@@ -242,11 +250,13 @@ export async function prepareSemanticPlan(question, env = {}, fetchModel = fetch
       const focus = narrow(data.focus);
       const broad = narrow(data.broad_focus);
       const combine = (left, right) => right && !left.includes(right) && !right.includes(left) ? left + ' ' + right : (right?.includes(left) ? right : left);
-      const alternate = combine(term(data.alternate_anchor, 16) || anchor, narrow(data.alternate_focus) || focus);
+      const alternateName = term(data.alternate_anchor, 16);
+      const alternate = combine(alternateName || anchor, narrow(data.alternate_focus) || focus);
       const official = term(data.official_term, 28);
+      const aliases = [...new Set([alternateName, official].filter(name => name && name !== anchor))];
       const queries = [...new Set([combine(anchor, focus), broad && combine(anchor, broad), official, alternate, anchor].filter(Boolean))];
       const context = [...new Set([focus, broad, narrow(data.alternate_focus), ...data.context.map(value => term(value, 16))].filter(Boolean))].slice(0, 8);
-      return { plan, queries: queries.slice(0, 3), subject: anchor, context, status: 'ready' };
+      return { plan, queries: queries.slice(0, 3), subject: anchor, aliases, context, status: 'ready' };
     }
     if (!data || Object.keys(data).length !== 1 || !Array.isArray(data.queries) || data.queries.length < 2 || data.queries.length > 4) throw new Error('invalid_search_plan');
     const queries = [...new Set(data.queries.map(query => {
